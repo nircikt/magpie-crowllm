@@ -33,7 +33,7 @@ magpie plugin add "D:\path\to\magpie-crowllm"
 2. 复制 `sk-…`
 3. magpie → 设置 → 模型 → CrowLLM → 登录 → 选 **CrowLLM API key** → 粘贴
 
-### 方式二：控制台令牌（多一步，多三件事）
+### 方式二：控制台令牌（一个字段，自动换出 sk- key）
 
 控制台令牌是浏览器会话里的 `access_token`（`Authorization: Bearer <它>`）。它**不是** API key，
 但用它可以自动建一条 sk- key，并且解锁「额度 / Crew 领奖 / key 管理」三件只有登录态才做得的事。
@@ -42,11 +42,14 @@ magpie plugin add "D:\path\to\magpie-crowllm"
 
 1. 浏览器登录 crowllm.com
 2. F12 → Network → 任取一条 `/api/` 请求 → Request Headers → 复制 `Authorization: Bearer` 后面那一整串
-3. magpie 里选 **CrowLLM 控制台令牌** → 粘贴 → 插件自动：验证令牌 → 复用名为 `magpie` 的 key
-   （没有就新建一条 `unlimited_quota` 的）→ 取明文 → 保存
+3. magpie 里选 **CrowLLM 控制台令牌** → 粘贴 → 完成
 
-> 令牌有有效期（站点侧 `access_expires_at`）。过期后 sk- key 照常可用，插件会在额度卡片上提示
-> 「控制台令牌已过期」，重新贴一次即可。**绝不会因为令牌过期而废掉你的 key。**
+之后插件在第一次真正发请求时自己换 key：复用名为 `magpie` 的 key（没有就新建一条 `unlimited_quota` 的）
+→ 取明文 → 进程内缓存 → `/v1/*` 用这条 sk- key。所以 magpie 里这个账号的「key」显示的是令牌本身，
+而实际调用上游的永远是 sk- key；用 `key` 工具可以随时把 sk- key 取出来（默认打码）。
+
+> 令牌有有效期（站点侧 `access_expires_at`）。过期后额度卡片会提示「控制台令牌已过期」，重新贴一次即可；
+> 想彻底不受影响就用方式一（sk- key）。
 
 ## 反代做了什么
 
@@ -107,7 +110,7 @@ magpie plugin add "D:\path\to\magpie-crowllm"
 
 ```bash
 node scripts/check.mjs        # 14 项自检：manifest / 图标 / 契约 / 无本机路径 / 无真 token
-node --test tests/runtime.test.mjs   # 18 个行为测试（真实源码 + 假 fetch）
+node --test tests/runtime.test.mjs   # 19 个行为测试（真实源码 + 假 fetch）
 ```
 
 目录：
