@@ -106,6 +106,20 @@ magpie plugin add "D:\path\to\magpie-crowllm"
 - 免费标记只给「定价 0 且在 free 分组（或 `:free` 后缀）」的 20 个模型 —— 不把"没定价行"的
   `*_thinking` 变体谎报成免费
 
+## 实测记录（2026-12-11，真机、真上游）
+
+| 项 | 命令 | 结果 |
+|---|---|---|
+| 模型目录 | `magpie plugin list --json` | provider `crowllm`、95 个模型、免费标记正确、两种登录方式都在 |
+| 反代打通 | `magpie provider test crowllm`（故意用无效 key） | `✗ chat 401 · This API key is not valid. (request id: 202612110916173183611928268d9d63H5nxF1g)` —— 请求真的到了 CrowLLM，401 被正确归一（站点对无效 key 有时回 429，插件按文案改判成 401，避免宿主当限流反复重试） |
+| 控制台令牌自动换 key | 令牌 → `/api/user/self` → `/api/token/` | 无效令牌得到 `控制台令牌已过期：重新登录一次（或用 sk- API key 登录）`，不会误杀账号 |
+| Crew 状态 | `crew_status` 工具 | `active: false`，奖池 `{limit: 50000000000, remaining: 45746000000}` —— 站点当前把活动关着，插件如实返回 `inactive` |
+| 额度卡片 | `magpie quota crowllm` | 三个动作（领今日 Crew 奖励 / 转一次小转盘 / 打开 Crew 页面）+ 只有 key 时给出「需要控制台令牌」的说明 |
+| 单元测试 | `node --test tests/runtime.test.mjs` | 19 passed |
+| 自检 | `node scripts/check.mjs` | 14 checks passed |
+
+> 没有账号密码可用（站点 `password_register_enabled: false` + Turnstile），所以「真 key 的完整对话」这一条
+> 只能等你自己登录后跑：`magpie plugin login crowllm` → 贴 key → `magpie provider test crowllm`。
 ## 开发
 
 ```bash
