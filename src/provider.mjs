@@ -80,8 +80,9 @@ export function modelEntry(row, { dynamic = false } = {}) {
     // 按次计费（quota_type=1）：ratio=0 但 price>0，$/次；cost 的 $/1M 形状表达不了
     ...(row.price > 0 && !(row.ratio > 0) && !row.free ? { costPerCallUsd: row.price } : {}),
     ...(row.structured ? { structuredOutput: true } : {}),
-    // 24h 健康度（定价表实测统计）：免费模型成功率 68–98% 不等，选模型急需
-    ...(row.successRate > 0 ? { health: { successRate24h: row.successRate, latencyMs24h: row.latencyMs, requests24h: row.requests24h } } : {}),
+    // 24h 健康度（定价表实测统计）：有请求量就报 —— 0% 成功率恰恰是最该警告的模型，
+    // 不能用 successRate>0 把它藏掉；无流量（requests24h=0）才省略
+    ...(row.requests24h > 0 ? { health: { successRate24h: row.successRate, latencyMs24h: row.latencyMs, requests24h: row.requests24h } } : {}),
     capabilities: {
       reasoning: row.reasoning === true,
       attachment,

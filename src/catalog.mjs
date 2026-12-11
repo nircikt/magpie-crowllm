@@ -63,15 +63,21 @@ export function createCatalog({ fetchImpl = globalThis.fetch, base = "https://cr
 
   async function load(group) {
     const ctrl = new AbortController()
-    const timer = setTimeout(() => ctrl.abort(new Error("catalog timeout")), TIMEOUT_MS)
+    // 宿主 fetchImpl 可能吞 AbortSignal：超时必须 Promise.race 兜底（relay/console 同款）
+    let timerReject
+    const guard = new Promise((_, reject) => { timerReject = reject })
+    const timer = setTimeout(() => { ctrl.abort(new Error("catalog timeout")); timerReject(new Error("catalog timeout")) }, TIMEOUT_MS)
     const headers = { "user-agent": userAgent, accept: "application/json" }
     try {
-      const [pricingRes, modelsRes] = await Promise.all([
-        fetchImpl(`${base}/api/pricing`, { headers, signal: ctrl.signal }),
-        fetchImpl(`${base}/v1/models`, { headers, signal: ctrl.signal }).catch(() => null),
+      const [pricingRes, modelsRes] = await Promise.race([
+        Promise.all([
+          fetchImpl(`${base}/api/pricing`, { headers, signal: ctrl.signal }),
+          fetchImpl(`${base}/v1/models`, { headers, signal: ctrl.signal }).catch(() => null),
+        ]),
+        guard,
       ])
       if (!pricingRes.ok) throw new Error(`pricing ${pricingRes.status}`)
-      const payload = await pricingRes.json()
+      const payload = await Promise.race([pricingRes.json(), guard])
       const rows = Array.isArray(payload?.data) ? payload.data : []
       if (rows.length === 0) throw new Error("pricing empty")
       const official = payload?.official_pricing && typeof payload.official_pricing === "object" ? payload.official_pricing : {}
@@ -88,7 +94,7 @@ export function createCatalog({ fetchImpl = globalThis.fetch, base = "https://cr
       if (skipped) log(`catalog: ${skipped} models are outside group "${group}" and were hidden`)
       let liveIds = 0
       if (modelsRes?.ok) {
-        const list = await modelsRes.json().catch(() => null)
+        const list = await Promise.race([modelsRes.json(), guard]).catch(() => null)
         liveIds = (Array.isArray(list?.data) ? list.data : []).filter((x) => x?.id).length
       }
       return { models: out, version: String(payload?.pricing_version ?? ""), liveIds }
@@ -97,9 +103,10 @@ export function createCatalog({ fetchImpl = globalThis.fetch, base = "https://cr
     }
   }
 
-  async function read() {
+  async function read(explicitGroup = null) {
     const now = Date.now()
-    const group = groupProvider ? await groupProvider().catch(() => "") : ""
+    // 调用方可显式传分组（provider.models 把本次 auth 的分组传进来，避免全局 auth 竞态串组）
+    const group = explicitGroup ?? (groupProvider ? await groupProvider().catch(() => "") : "")
     lastGroup = group
     const c = cacheOf(group)
     if (c.models && now - c.last < OK_TTL) return c.models
@@ -129,17 +136,17 @@ export function createCatalog({ fetchImpl = globalThis.fetch, base = "https://cr
   return {
     read,
 
-    // 目录条目：活目录优先，拉不到时用生成表（含真实 context/模态）
+    // 目录条目：活目录优先，拉不到时用生成表（含真实 context/模态）。
+    // 绝不拿共享 lastGroup 的缓存兜底：多账号并发时那是【别的分组】的目录（串卡）。
+    // read() 失败已返回本分组旧值；live 为 null 说明本分组无缓存 → 静态表才是诚实兜底。
     entries(live) {
-      const src = live ?? caches.get(lastGroup)?.models ?? null
-      return src ? Object.values(src) : MODEL_ROWS.map((r) => modelEntry(r, { dynamic: true }))
+      return live ? Object.values(live) : MODEL_ROWS.map((r) => modelEntry(r, { dynamic: true }))
     },
 
     // 免费货架（价格 0 且在 free 组）。不依赖 this，解构调用也安全。
     async freeModels() {
       const live = await read()
-      const src = live ?? caches.get(lastGroup)?.models ?? null
-      const rows = src ? Object.values(src) : MODEL_ROWS.map((r) => modelEntry(r, { dynamic: true }))
+      const rows = live ? Object.values(live) : MODEL_ROWS.map((r) => modelEntry(r, { dynamic: true }))
       return rows.filter((m) => m.free === true).map((m) => m.id)
     },
 

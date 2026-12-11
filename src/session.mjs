@@ -70,7 +70,8 @@ export function createConsoleSession({
   let expiresAt = access ? jwtExpiryMs(access) : 0
   let inflight = null
 
-  const expired = (at = expiresAt) => (at > 0 ? at - LEAD_MS <= now() : true)
+  // 有刷新链才提前 2 分钟换新；纯 JWT（没救）按硬过期判，别提前最多 2 分钟谎报过期
+  const expired = (at = expiresAt) => (at > 0 ? at - (refresh ? LEAD_MS : 0) <= now() : true)
 
   // 一次刷新 = 一次轮换：一定要落盘，不管调用方是谁
   const persistRotated = async (value, mintedAt) => {
@@ -88,11 +89,15 @@ export function createConsoleSession({
     const onAbort = () => ctrl.abort(signal?.reason)
     if (signal?.aborted) ctrl.abort(signal.reason)
     else if (signal) signal.addEventListener("abort", onAbort, { once: true })
-    const timer = setTimeout(() => ctrl.abort(new Error("refresh timeout")), timeoutMs)
+    // 宿主 fetchImpl 可能吞 AbortSignal：超时必须 Promise.race 兜底，不能只靠 abort
+    let timerReject
+    const guard = new Promise((_, reject) => { timerReject = reject })
+    const timer = setTimeout(() => { ctrl.abort(new Error("refresh timeout")); timerReject(new Error("refresh timeout")) }, timeoutMs)
+    if (signal?.aborted) { clearTimeout(timer); throw new ConsoleError(0, "CrowLLM 刷新会话已取消") }
     let res
     let text = ""
     try {
-      res = await fetchImpl(`${base}${REFRESH_PATH}`, {
+      res = await Promise.race([fetchImpl(`${base}${REFRESH_PATH}`, {
         method: "POST",
         headers: {
           "content-type": "application/json",
@@ -104,9 +109,9 @@ export function createConsoleSession({
         },
         body: "{}",
         signal: ctrl.signal,
-      })
+      }), guard])
       // body 也在同一个超时里：headers 到了 body 挂死不能无限等（P1 实测）
-      text = await res.text()   // 不吞错：abort/断流要传播到 catch 归一��� ConsoleError
+      text = await Promise.race([res.text(), guard])   // 不吞错：abort/断流要传播到 catch 归一成 ConsoleError
     } catch (error) {
       throw new ConsoleError(0, `CrowLLM 刷新会话不可达：${error?.message ?? error}`)
     } finally {
@@ -140,6 +145,12 @@ export function createConsoleSession({
 
   // 先试最新的（可能来自 credstore），401 再试账号原件（可能还在宽限期）
   async function mint({ signal } = {}) {
+    // 跨进程轮换：别的进程可能已经换了新 Cookie 落盘。本会话内存值不重读就永远是旧的，
+    // 两枚候选全被站点作废 → 假 401（credstore 里明明有活链）。每次 mint 前重读一次盘。
+    if (isRefreshCookieValue(raw)) {
+      const stored = latestRefresh(raw, credPath)
+      if (stored && stored !== refresh) refresh = stored
+    }
     const candidates = [refresh, raw].filter((v, i, arr) => v && arr.indexOf(v) === i)
     let last
     for (const candidate of candidates) {
@@ -148,6 +159,14 @@ export function createConsoleSession({
       } catch (error) {
         last = error
         if (error?.status !== 401) throw error
+        // 401 回退前再查一次盘：并发进程可能刚好在这几秒里轮换出了新值
+        if (isRefreshCookieValue(raw)) {
+          const stored = latestRefresh(raw, credPath)
+          if (stored && stored !== refresh && !candidates.includes(stored)) {
+            refresh = stored
+            candidates.splice(candidates.indexOf(candidate) + 1, 0, stored)
+          }
+        }
         if (candidate !== candidates.at(-1)) log("stored refresh cookie was rejected; falling back to the account's own value", "debug")
       }
     }

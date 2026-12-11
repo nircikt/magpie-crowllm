@@ -595,9 +595,13 @@ test("relay：stream:true 但上游回裸 JSON → 补成合法 SSE（否则宿�
   assert.match(res.headers.get("content-type"), /text\/event-stream/)
   const text = await res.text()
   const frames = text.split("\n\n").filter(Boolean)
-  assert.equal(frames.length, 2, "一帧数据 + 一帧 [DONE]")
-  assert.match(frames[0], /^data: \{/)
-  assert.equal(frames[1].trim(), "data: [DONE]")
+  assert.equal(frames.length, 3, "delta 帧 + finish 帧 + [DONE]")
+  const first = JSON.parse(frames[0].slice(6))
+  assert.equal(first.object, "chat.completion.chunk")
+  assert.equal(first.choices[0].delta.content, "你好", "message 必须转成 delta，否则宿主空回复")
+  const fin = JSON.parse(frames[1].slice(6))
+  assert.equal(fin.choices[0].finish_reason, "stop")
+  assert.equal(frames[2].trim(), "data: [DONE]")
 })
 
 test("relay：非流式重包后必须去掉 content-encoding / content-length（否则解压失败）", async () => {
@@ -699,7 +703,8 @@ test("relay：gemini 流路径纠正到 /v1beta，裸 JSON 也按 SSE 补帧", a
   assert.match(res.headers.get("content-type"), /text\/event-stream/)
   const text = await res.text()
   assert.match(text, /data: \{/)
-  assert.match(text, /data: \[DONE\]/)
+  assert.match(text, /candidates/)
+  assert.ok(!text.includes("[DONE]"), "Gemini 线不发 [DONE]（Google SDK 不认，会解析报错）")
 })
 
 test("relay：gemini 数组错误信封 [{error}] 不吞成 200", async () => {
@@ -869,21 +874,40 @@ test("relay：signal 预先 abort + 非流式 body 永不出 → 有界落定，
   assert.ok(res.status >= 500)
 })
 
-test("relay：signal 预先 abort 的 SSE → 立刻 cancel 上游，不再 pull（P1��", async () => {
+test("relay：signal 预先 abort → 根本不发请求，立刻错误 Response（P1）", async () => {
   const ctrl = new AbortController()
   ctrl.abort(new Error("host stopped"))
+  let calls = 0
+  const relay = relayWith(async () => { calls += 1; return json({ ok: true }) })
+  const res = await relay("https://crowllm.com/v1/chat/completions", {
+    method: "POST", body: JSON.stringify({ stream: true }), signal: ctrl.signal,
+  })
+  assert.equal(calls, 0, "预先 abort 不许碰上游")
+  assert.ok(res.status >= 500)
+})
+
+test("relay：SSE 中途 abort → cancel 上游并错误落定，不再 pull", async () => {
+  const ctrl = new AbortController()
   let cancelled = false
-  let pulled = 0
+  let pulls = 0
   const relay = relayWith(async () => new Response(new ReadableStream({
-    pull() { pulled += 1 }, cancel() { cancelled = true },
+    pull(c) {
+      pulls += 1
+      if (pulls === 1) c.enqueue(new TextEncoder().encode("data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n"))
+      // 第二帧起挂住，等 abort
+    },
+    cancel() { cancelled = true },
   }), { status: 200, headers: { "content-type": "text/event-stream" } }))
   const res = await relay("https://crowllm.com/v1/chat/completions", {
     method: "POST", body: JSON.stringify({ stream: true }), signal: ctrl.signal,
   })
-  await res.text().catch(() => "")
-  assert.ok(pulled <= 1, "最多允许 reader 锁定时的队列预拉一次")
-  assert.equal(cancelled, true)
-  assert.ok(res.status >= 500)
+  assert.equal(res.status, 200)
+  const reader = res.body.getReader()
+  const first = await reader.read()
+  assert.ok(!first.done)
+  ctrl.abort(new Error("host stopped"))
+  await assert.rejects(() => reader.read())
+  assert.equal(cancelled, true, "abort 必须 cancel 上游 reader")
 })
 
 test("relay：input 为 Request 对象或相对路径 → 返回 Response 不抛（P1）", async () => {
@@ -1108,4 +1132,214 @@ test("index：冷启动先 models 后 loader —— 用调用方 auth 兜底，f
   const models = await plugin.provider.models({}, { auth: authConsole() })
   assert.ok(models["a:free"])
   assert.equal(models["b-pro"], undefined)
+})
+
+test("relay：Request 对象输入（init 缺省）—— POST 不当 GET、不重试、include_usage 照注", async () => {
+  const calls = []
+  const failRelay = createRelay({
+    fetchImpl: async (url, init) => { calls.push(init?.method); throw new Error("connection reset") },
+    getAuth: async () => ({ key: "sk-x" }), tokenOf: (a) => a.key,
+  })
+  const req = new Request("https://crowllm.com/v1/chat/completions", {
+    method: "POST", body: JSON.stringify({ model: "m", stream: true }),
+    headers: { "content-type": "application/json" },
+  })
+  const res = await failRelay(req)
+  assert.ok(res.status >= 500)
+  assert.equal(calls.length, 1, "POST 连接失败绝不重试（双倍计费）")
+  assert.equal(calls[0], "POST")
+
+  let seen = null
+  const okRelay = createRelay({
+    fetchImpl: async (url, init) => { seen = init; return json({ choices: [{ message: { content: "hi" } }] }) },
+    getAuth: async () => ({ key: "sk-x" }), tokenOf: (a) => a.key,
+  })
+  const req2 = new Request("https://crowllm.com/v1/chat/completions", {
+    method: "POST", body: JSON.stringify({ model: "m", stream: true }),
+    headers: { "content-type": "application/json" },
+  })
+  const res2 = await okRelay(req2)
+  assert.equal(res2.status, 200)
+  assert.equal(seen.method, "POST")
+  const sent = JSON.parse(typeof seen.body === "string" ? seen.body : new TextDecoder().decode(seen.body))
+  assert.equal(sent.stream_options.include_usage, true, "Request 体也要注入 include_usage")
+})
+
+test("relay：GET Request 连接失败仍重试一次；Request.signal 预先 abort 立刻落定", async () => {
+  let n = 0
+  const relay = createRelay({
+    fetchImpl: async () => { n += 1; throw new Error("connection reset") },
+    getAuth: async () => ({ key: "sk-x" }), tokenOf: (a) => a.key,
+  })
+  const res = await relay(new Request("https://crowllm.com/v1/models"))
+  assert.ok(res.status >= 500)
+  assert.equal(n, 2, "GET 重试一次")
+
+  const ctrl = new AbortController(); ctrl.abort(new Error("stop"))
+  const relay2 = createRelay({
+    fetchImpl: async () => { throw new Error("不该走到这里") },
+    getAuth: async () => ({ key: "sk-x" }), tokenOf: (a) => a.key,
+  })
+  const res2 = await relay2(new Request("https://crowllm.com/v1/models", { signal: ctrl.signal }))
+  assert.ok(res2.status >= 500)
+})
+
+test("credstore：陈旧锁（死 pid）可抢，写完只删自己的锁；拒绝覆盖不给死链续命", async () => {
+  const { saveRefresh, latestRefresh } = await import("../src/credstore.mjs")
+  const path = join(tmpdir(), "magpie-crowllm-lock-" + Date.now() + ".json")
+  // 死 pid + 超龄锁 → 必须能抢下来完成写入
+  writeFileSync(path + ".lock", "999999999 " + (Date.now() - 60_000))
+  saveRefresh("sk-lock", "eeeeeeeeeeeeeeee", path, 5000)
+  assert.equal(latestRefresh("sk-lock", path), "eeeeeeeeeeeeeeee")
+  assert.ok(!readdirSync(tmpdir()).includes(basename(path) + ".lock"), "锁必须释放")
+  // 拒绝旧铸造时刻覆盖时 updatedAt 不许被 bump（死链不续命）
+  const before = JSON.parse(readFileSync(path, "utf8"))
+  const fp = Object.keys(before)[0]
+  const oldUpdated = before[fp].updatedAt
+  await new Promise((r) => setTimeout(r, 10))
+  saveRefresh("sk-lock", "ffffffffffffffff", path, 1000)
+  const after = JSON.parse(readFileSync(path, "utf8"))
+  assert.equal(after[fp].refresh, "eeeeeeeeeeeeeeee")
+  assert.equal(after[fp].updatedAt, oldUpdated, "拒绝覆盖不得 bump updatedAt")
+  for (const f of readdirSync(tmpdir()).filter((x) => x.startsWith(basename(path)))) unlinkSync(join(tmpdir(), f))
+})
+
+test("provider：0% 成功率但有流量的模型必须带 health 警告，不能被藏掉", async () => {
+  const { modelEntry } = await import("../src/provider.mjs")
+  const e = modelEntry({ id: "bad:free", free: true, toolcall: true, successRate: 0, latencyMs: 9000, requests24h: 500 })
+  assert.ok(e.health, "有流量就要报健康度")
+  assert.equal(e.health.successRate24h, 0)
+  const none = modelEntry({ id: "cold:free", free: true, toolcall: true, successRate: 0, latencyMs: 0, requests24h: 0 })
+  assert.equal(none.health, undefined)
+})
+
+test("credstore：新鲜活锁竞争 → 等待后放弃落盘，绝不裸跑临界区、绝不删别人的锁", async () => {
+  const path = join(tmpdir(), "crowllm-lock2-" + Date.now() + ".json")
+  writeFileSync(path + ".lock", process.pid + " " + Date.now() + " foreign-token")
+  const t0 = Date.now()
+  saveRefresh("sk-contend", "eeeeeeeeeeeeeeee", path, 5000)
+  assert.ok(Date.now() - t0 >= 4500, "拿不到锁必须等（有界），不能直接写")
+  assert.ok(!latestRefresh("sk-contend", path), "没拿到锁就不许落盘")
+  assert.equal(readFileSync(path + ".lock", "utf8").includes("foreign-token"), true, "不许删别人的锁")
+  for (const f of readdirSync(tmpdir()).filter((x) => x.startsWith(basename(path)))) unlinkSync(join(tmpdir(), f))
+})
+
+test("session：mint 前重读 credstore —— 别的进程轮换出的新 Cookie 必须用上（跨进程假 401）", async () => {
+  const path = join(tmpdir(), "crowllm-sess-" + Date.now() + ".json")
+  const cred = "refreshcookieAAAA1234"
+  saveRefresh(cred, "cookieV1aaaaaaaaaaaa", path, 1000)
+  let seenCookie = ""
+  const session = createConsoleSession({
+    credential: cred, credPath: path,
+    fetchImpl: async (url, init) => {
+      seenCookie = init.headers.cookie
+      return json({ data: { access_token: jwtOf(Math.floor(Date.now() / 1000) + 900), access_expires_at: Math.floor(Date.now() / 1000) + 900 } })
+    },
+  })
+  await session.accessToken()
+  assert.ok(seenCookie.includes("cookieV1aaaaaaaaaaaa"))
+  saveRefresh(cred, "cookieV2bbbbbbbbbbbb", path, Date.now())   // 另一进程轮换落盘
+  await session.accessToken({ force: true })
+  assert.ok(seenCookie.includes("cookieV2bbbbbbbbbbbb"), "mint 前必须重读盘，否则两枚候选全是死值")
+  for (const f of readdirSync(tmpdir()).filter((x) => x.startsWith(basename(path)))) unlinkSync(join(tmpdir(), f))
+})
+
+test("usage：订阅拉取失败 ≠ 无订阅 —— 钱包 0 赠金 0 也不许判 used:100；失败回退不串别的账号", async () => {
+  const { createUsageReader } = await import("../src/usage.mjs")
+  const future = Math.floor(Date.now() / 1000) + 86400
+  let failSubs = true
+  const consoleClient = {
+    self: async () => ({ quota: 0, earned_quota: 0, group: "free" }),
+    subscriptionSelf: async () => {
+      if (failSubs) throw Object.assign(new Error("subs 5xx"), { status: 500 })
+      return { subscriptions: [{ subscription: { status: "active", end_time: future, amount_total: 1000000, amount_used: 0, title: "Pro" } }] }
+    },
+  }
+  const reader = createUsageReader({ consoleClient, fetchImpl: async () => json({}) })
+  const authA = { key: jwtOf(Math.floor(Date.now() / 1000) + 3600, { sub: "acct-a" }) }
+  const out = await reader.read(async () => authA, "crowllm")
+  const wallet = out.windows.find((w) => w.name === "钱包")
+  assert.equal(wallet.used, undefined, "订阅未知不许判耗尽")
+  // A 拿到订阅后，B 的订阅失败：绝不回退成 A 的订阅
+  failSubs = false
+  await reader.read(async () => authA, "crowllm")
+  failSubs = true
+  const authB = { key: jwtOf(Math.floor(Date.now() / 1000) + 3600, { sub: "acct-b" }) }
+  const outB = await reader.read(async () => authB, "crowllm")
+  assert.ok(!outB.windows.some((w) => w.name === "Pro"), "B 不许显示 A 的订阅")
+})
+
+test("usage：冷启动失败也节流 —— 5 秒内第二次读不再打站点", async () => {
+  const { createUsageReader } = await import("../src/usage.mjs")
+  let calls = 0
+  const consoleClient = {
+    self: async () => { calls += 1; throw Object.assign(new Error("net down"), { status: 500 }) },
+    subscriptionSelf: async () => ({}),
+  }
+  const reader = createUsageReader({ consoleClient, fetchImpl: async () => json({}) })
+  const auth = { key: jwtOf(Math.floor(Date.now() / 1000) + 3600, { sub: "cold" }) }
+  const a = await reader.read(async () => auth, "crowllm")
+  assert.ok(a.error)
+  const n = calls
+  const b = await reader.read(async () => auth, "crowllm")
+  assert.equal(calls, n, "FAIL_TTL 内不许再打上游")
+  assert.ok(b.error)
+})
+
+test("relay：Anthropic 原生线 type:error 首帧 → 归一错误，不承诺 200 透传", async () => {
+  const relay = relayWith(async () => sse(['data: {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}\n\n']))
+  const res = await relay("https://crowllm.com/v1/messages", { method: "POST", body: JSON.stringify({ stream: true }) })
+  assert.ok(res.status >= 400, "错误帧被当正常帧承诺 200：" + res.status)
+})
+
+test("relay：二进制直通是 pull 驱动 —— 消费端不读，上游不许全量泵进内存", async () => {
+  let pulls = 0
+  const upstream = new ReadableStream({
+    pull(c) { pulls += 1; if (pulls <= 5) c.enqueue(new Uint8Array([pulls])); else c.close() },
+  })
+  const relay = relayWith(async () => new Response(upstream, { status: 200, headers: { "content-type": "image/png" } }))
+  const res = await relay("https://crowllm.com/v1/images/generations", { method: "POST", body: "{}" })
+  const reader = res.body.getReader()
+  await reader.read()
+  await new Promise((r) => setTimeout(r, 60))
+  assert.ok(pulls <= 3, "pull 驱动：上游只该被读消费端要的帧数（实际 " + pulls + "）")
+  await reader.cancel()
+})
+
+test("relay：入站 headers 含非法值 → 502 Response，绝不抛 TypeError", async () => {
+  const relay = relayWith(async () => json({ ok: true }))
+  const res = await relay("https://crowllm.com/v1/models", { headers: { "x-bad": "a\nb" } })
+  assert.equal(res.status, 502)
+})
+
+test("console：ensureKey 不选受限/耗尽的 key —— 宁可新建", async () => {
+  let created = false
+  const client = createConsole({
+    fetchImpl: async (url, init) => {
+      const u = String(url)
+      if (u.includes("/api/token/") && init?.method === "POST" && u.endsWith("/key")) return json({ success: true, data: { key: "abc123" } })
+      if (u.includes("/api/token/") && init?.method === "POST") { created = true; return json({ success: true, data: { id: 2 } }) }
+      if (u.includes("/api/token/")) return json({ success: true, data: { items: [
+        { id: 1, name: "other", status: 1, unlimited_quota: false, remain_quota: 0, model_limits_enabled: false, created_time: 9 },
+        { id: 3, name: "limited", status: 1, unlimited_quota: true, model_limits_enabled: true, created_time: 8 },
+      ] } })
+      return json({ success: true, data: {} })
+    },
+  })
+  const got = await client.ensureKey({ token: "t", name: "magpie" })
+  assert.equal(created, true, "耗尽/受限 key 不可用，必须新建")
+  assert.equal(got.key, "sk-abc123")
+})
+
+test("checkin：单跳挂死也按 deadline ��回 partial —— 不超宿主硬限", async () => {
+  const { createCrewRunner } = await import("../src/checkin.mjs")
+  const consoleClient = {
+    crewStatus: async () => ({ active: true }),
+    crewWheel: () => new Promise(() => {}),   // 永久挂住
+  }
+  const runner = createCrewRunner({ consoleClient })
+  const t0 = Date.now()
+  const r = await runner.run({ token: "x", deadlineMs: 300 })
+  assert.equal(r.timed_out, true)
+  assert.ok(Date.now() - t0 < 2000, "到点必须落定 partial")
 })

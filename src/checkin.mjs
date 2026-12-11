@@ -42,7 +42,23 @@ export function createCrewRunner({ consoleClient, log = () => {} } = {}) {
     let credit = 0
     let claimed = 0
     let spins = 0
+    let wheel0 = null
+    let bank = {}
     const timeUp = () => Date.now() > stopAt
+    // 截止信号 + 每跳预算：单跳 console 默认 20s、401 重试最坏 60s，会超宿主 55s 硬限。
+    // 到点 abort 所有在途调用，并让任何 await 立刻落定 → 返回 partial（已完成部分已入账）。
+    const deadlineCtrl = new AbortController()
+    let deadlineReject
+    const deadlineRace = new Promise((_, reject) => { deadlineReject = reject })
+    const deadlineTimer = setTimeout(() => {
+      deadlineCtrl.abort(new Error("crew deadline"))
+      deadlineReject(Object.assign(new Error("crew deadline"), { __deadline: true }))
+    }, Math.max(0, stopAt - Date.now()))
+    const onOuterAbort = () => deadlineCtrl.abort(signal?.reason)
+    if (signal?.aborted) deadlineCtrl.abort(signal.reason)
+    else if (signal) signal.addEventListener("abort", onOuterAbort, { once: true })
+    const callOpts = () => ({ token, signal: deadlineCtrl.signal, timeoutMs: Math.max(1000, stopAt - Date.now()) })
+    const bounded = (promise) => Promise.race([promise, deadlineRace])
     const partial = () => ({
       active: true, outcome: "partial", timed_out: true, claimed, credit, creditUsd: quotaToUsd(credit), spins,
       left: Math.max(0, Number(bank?.small?.earned ?? 0) - Number(bank?.small?.spent ?? 0)),
@@ -51,7 +67,7 @@ export function createCrewRunner({ consoleClient, log = () => {} } = {}) {
     })
     const step = async (name, fn) => {
       try {
-        const out = await fn()
+        const out = await bounded(fn())
         detail.push({ step: name, ok: true, ...(out ?? {}) })
         return out
       } catch (error) {
@@ -65,7 +81,8 @@ export function createCrewRunner({ consoleClient, log = () => {} } = {}) {
       catch (error) { if (error?.status === 401) throw error; return null }
     }
 
-    const status = preStatus ?? await consoleClient.crewStatus({ token, signal })
+    try {
+    const status = preStatus ?? await bounded(consoleClient.crewStatus(callOpts()))
     if (status?.active !== true) {
       return {
         active: false,
@@ -76,11 +93,8 @@ export function createCrewRunner({ consoleClient, log = () => {} } = {}) {
       }
     }
 
-    // 先声明再判超时：partial() 闭包引用 bank/wheel0，TDZ 内调用会 ReferenceError
-    let wheel0 = null
-    let bank = {}
     if (timeUp()) return partial()
-    wheel0 = await consoleClient.crewWheel({ token, signal })
+    wheel0 = await bounded(consoleClient.crewWheel(callOpts()))
     bank = wheel0?.bank ?? {}
     const tasks = new Set((bank?.tasks ?? wheel0?.wheel?.bank?.tasks ?? []).map((t) => t?.key ?? t))
     detail.push({
@@ -94,7 +108,7 @@ export function createCrewRunner({ consoleClient, log = () => {} } = {}) {
     // 1) 每日免费
     if (bank?.daily?.available === true) {
       if (timeUp()) return partial()
-      const r = await soft("daily", () => consoleClient.crewDaily({ token, signal }))
+      const r = await soft("daily", () => consoleClient.crewDaily(callOpts()))
       if (r?.granted === true) claimed++
       if (r?.bank) bank = r.bank
     } else {
@@ -111,7 +125,7 @@ export function createCrewRunner({ consoleClient, log = () => {} } = {}) {
       const due = thresholds.filter((t) => Number(t) <= clicks).length - collected
       if (!(due > 0)) break
       if (timeUp()) return partial()
-      const r = await soft("collect", () => consoleClient.crewCollect({ token, signal }))
+      const r = await soft("collect", () => consoleClient.crewCollect(callOpts()))
       if (!r) break
       const got = Number(r?.granted ?? 0)
       if (!(got > 0)) break
@@ -124,7 +138,7 @@ export function createCrewRunner({ consoleClient, log = () => {} } = {}) {
     // 3) 转帖任务（granted:true → 小盘 +1，同样只回 granted，本地补 earned）
     if (status?.repost_url && !tasks.has("repost")) {
       if (timeUp()) return partial()
-      const r = await soft("repost", () => consoleClient.crewRepost({ token, signal }))
+      const r = await soft("repost", () => consoleClient.crewRepost(callOpts()))
       if (r?.granted === true) {
         claimed++
         if (r?.bank) bank = r.bank
@@ -137,7 +151,7 @@ export function createCrewRunner({ consoleClient, log = () => {} } = {}) {
       const left = Number(bank?.small?.earned ?? 0) - Number(bank?.small?.spent ?? 0)
       if (!(left > 0)) break
       if (timeUp()) return partial()
-      const r = await soft("spin", () => consoleClient.crewSpin("small", { token, signal }))
+      const r = await soft("spin", () => consoleClient.crewSpin("small", callOpts()))
       if (!r) break
       const spin = r?.spin
       if (!spin?.id) break
@@ -165,6 +179,13 @@ export function createCrewRunner({ consoleClient, log = () => {} } = {}) {
       pendingVisits,
       resetsAt: Number(bank?.daily?.resets_at ?? wheel0?.bank?.daily?.resets_at ?? 0) || 0,
       detail,
+    }
+    } catch (error) {
+      if (error?.__deadline) return partial()
+      throw error
+    } finally {
+      clearTimeout(deadlineTimer)
+      if (signal) signal.removeEventListener("abort", onOuterAbort)
     }
   }
 

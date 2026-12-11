@@ -1,5 +1,60 @@
 # CHANGELOG
 
+## 0.3.3 — 2026-12-11
+
+第二轮全量 bug 审计（两个���立审计会话 + 主会话逐行复核）后的集中修复。86 项回归测试全绿。
+
+### P1（丢链 / 双倍计费 / 错误路由 / 永久挂死）
+
+- **credstore 锁竞争下零互斥**：拿不到锁（新鲜活锁）时不等待、不重试，直接裸跑 read-modify-write
+  临界区 —— 两进程并发写会整库覆盖，丢掉另一账号刚轮换的 refresh Cookie（重启即 401）。
+  现改为有界自旋等待（5s，Atomics.wait 短睡），拿不到就放弃本次落盘（内存已是最新值）；
+  释放只删 token 匹配的锁（抢锁后原持有者不再误删新持有者的锁）。
+- **relay Request 对象输入丢 method/body/signal**：init 缺省时 POST 被当 GET 发（连接失败还按
+  GET 重试 = 双倍计费），body 的 stream:true 看不见 → include_usage 不注入（流式无 usage 帧）。
+  入口统一归一成 (url, init)；显式 init 里的 undefined 值不再盖掉 Request 自带 signal。
+- **session 跨进程假 401**：会话内存 refresh 构造后永不重读 credstore，别的进程轮换落盘后
+  本会话两枚候选全是死值。mint 前与 401 回退前各重读一次盘。
+- **usage 订阅失败误判耗尽**：subscriptionSelf 5xx/超时被当「无订阅」，纯订阅账号（钱包 0 赠金 0）
+  被打 used:100 排到队尾。现 subsOk 门控：订阅未知 ≠ 无订阅。失败回退按账号隔离，不再串卡。
+- **控制台/目录/账单路径只靠 AbortSignal**：宿主 fetchImpl 可能吞信号（relay 早已 race 防御，
+  这些路径没有）→ 上游挂死时永久不落地，吊死目录/额度/签到。console.attempt、session.mintOnce、
+  catalog.load、viaBillingApi、verifyQuotaUnit 全部补 Promise.race 超时兜底 + 预先 abort 立刻落定。
+- **rawFetch 预先 abort 永挂**：ctrl.abort 发生在 abortPromise 监听器挂上之前，fetchImpl 吞信号时
+  race 永不落定。现监听器挂上后立即检查 ctrl.signal.aborted 直接 throw。
+
+### P2（竞态 / 形状 / 健壮性）
+
+- **SSE 错误帧被承诺 200**：Anthropic 原生线 `type:"error"` 首帧因 hasContent 过宽被当正常帧透传。
+  现 type==="error" 不算内容，按真实码归一。
+- **裸 JSON 补帧形状错误**：chat.completion 整对象包成单帧，openai-compatible 解析器取不到 delta →
+  宿主「空回复」。现合成 chunk 序列（message→delta、finish 帧、usage 帧、[DONE]）；Gemini 体
+  逐元素成帧且不发 [DONE]（Google SDK 不认）。
+- **二进制直通无背压无看门狗**：start() 无界泵全量堆内存、body 中途停住永久挂死。改 pull 驱动
+  （消费端要一帧才读一帧）+ 120s 空闲看门狗。SSE 看门狗同样加 pull 背压（等消费端期间暂停空闲判定），
+  并续用握手 decoder（跨 chunk 多字节检查不丢）。
+- **catalog 跨分组串目录**：entries/freeModels 失败兜底读共享 lastGroup（并发时是别的账号的��组）。
+  现兜底只用本分组缓存或静态表；read(explicitGroup) 支持调用方显式传分组，provider.models 把
+  本次 auth 的分组传进去（全局 getAuthRef 最后写入者可能是别的账号）。
+- **checkin 单跳不受 40s 截止约束**：console 单跳 20s、401 重试最坏 60s 超宿主 55s 硬限。现截止
+  信号 abort 所有在途调用 + 每跳 timeoutMs=剩余预算 + 任何 await 到点立刻落定 partial。
+- **ensureKey 选到受限/耗尽 key**：usable 只查 status/过期。现加 unlimited_quota/remain_quota>0
+  且 !model_limits_enabled，不满足宁可新建。
+- **derivedKeys 缓存命中永不复核**：被吊销的 sk- key 卡死到重启。加 10 分�� TTL 自愈；
+  keyInflight 去重（并发首用不再重复建 key）。
+- **consoleTokenProvider 单槽会话**：多账号交替即重建风暴。改按凭据 LRU Map（上限 8）。
+- **usage 冷启动失败无节流**：FAIL_TTL 守卫要求必须有旧值，首次失败后每次卡片刷新都真打站点。
+  控制台与账单路径都改为失败即节流（无旧值返回错误形状）。
+- **loader/usage/action 的 getAuth 裸抛**：宿主存储抖动时 loader 抛异常（宿主只见空响应）。
+  全部包 try/catch → 503 kept / 错误形状。
+- **入站 headers 非法值抛 TypeError**：rawFetch 的 new Headers 包 try/catch → 502 Response；
+  已归一的 ApiError 不再重试、保留原状态码。
+- **JWT-only 账号提前 2 分钟谎报过期**：LEAD 提前量只用于有刷新链的场景，纯 JWT 按硬过期判。
+- **saveRefresh 拒绝覆盖仍 bump updatedAt**：给死链续命挤掉活跃账号。拒绝时原样保留。
+- **0% 成功率模型被藏掉健康度**：health 门控 successRate>0 改 requests24h>0（有流量就报，
+  0% 恰恰最该警告）。
+- **tools max_spins 小数多转一轮**：Math.floor。
+
 ## 0.3.2 — 2026-12-11
 
 全量自检后的可靠性/效率集中修复。三个独立审计会话实测复现 P0/P1 级问题，逐条修复并补回归测试。

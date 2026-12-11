@@ -65,13 +65,39 @@ async function sniffBusinessError(res) {
   return repack()
 }
 
-// 上游回了裸 JSON 而客户端要的是流：补成合法的单帧 SSE + [DONE]
+// 上游回了裸 JSON 而客户端要的是流：补成合法 SSE。
+// chat.completion 整对象必须转成 chunk 序列（message→delta），否则 openai-compatible
+// 解析器取不到 delta → 宿主收到「空回复」。Gemini 体逐元素成帧，且不发 [DONE]（它不认）。
 function sseFromPayload(text, res) {
   const encoder = new TextEncoder()
   const frames = []
   const trimmed = text.trim()
-  if (trimmed) frames.push(`data: ${trimmed}\n\n`)
-  frames.push("data: [DONE]\n\n")
+  let payload = null
+  try { payload = trimmed ? JSON.parse(trimmed) : null } catch { payload = null }
+  let gemini = false
+  if (payload && !Array.isArray(payload) && Array.isArray(payload.choices) && payload.choices[0]?.message) {
+    const base = { id: payload.id ?? "chatcmpl-normalized", object: "chat.completion.chunk", created: payload.created ?? Math.floor(Date.now() / 1000), model: payload.model ?? "" }
+    for (const ch of payload.choices) {
+      const msg = ch.message ?? {}
+      const delta = {}
+      if (msg.role) delta.role = msg.role
+      if (msg.content) delta.content = msg.content
+      if (msg.reasoning_content) delta.reasoning_content = msg.reasoning_content
+      if (msg.tool_calls) delta.tool_calls = msg.tool_calls
+      frames.push(`data: ${JSON.stringify({ ...base, choices: [{ index: ch.index ?? 0, delta, finish_reason: null }] })}\n\n`)
+      frames.push(`data: ${JSON.stringify({ ...base, choices: [{ index: ch.index ?? 0, delta: {}, finish_reason: ch.finish_reason ?? "stop" }] })}\n\n`)
+    }
+    if (payload.usage) frames.push(`data: ${JSON.stringify({ ...base, choices: [], usage: payload.usage })}\n\n`)
+  } else if (Array.isArray(payload) && payload[0]?.candidates) {
+    gemini = true
+    for (const el of payload) frames.push(`data: ${JSON.stringify(el)}\n\n`)
+  } else if (payload && !Array.isArray(payload) && payload.candidates) {
+    gemini = true
+    frames.push(`data: ${trimmed}\n\n`)
+  } else if (trimmed) {
+    frames.push(`data: ${trimmed}\n\n`)
+  }
+  if (!gemini) frames.push("data: [DONE]\n\n")
   const body = new ReadableStream({
     start(controller) {
       for (const frame of frames) controller.enqueue(encoder.encode(frame))
@@ -109,7 +135,7 @@ async function sseHandshake(res, signal) {
   try {
     while (true) {
       const { value, done } = await Promise.race([reader.read(), abortPromise])
-      if (done) return { reader, chunks, carry, closed: true }
+      if (done) return { reader, chunks, carry, closed: true, decoder }
       chunks.push(value)
       carry += decoder.decode(value, { stream: true })
       if (!carry.includes("\n")) continue
@@ -126,14 +152,14 @@ async function sseHandshake(res, signal) {
         const codeBad = payload?.code != null && !SUCCESS_CODES.has(String(payload.code).toLowerCase())
         const envelopeBad = payload?.success === false
         // 正常帧的形状：OpenAI choices / Gemini candidates / Responses type / delta
-        const hasContent = payload?.choices || payload?.candidates || payload?.delta || typeof payload?.type === "string"
+        const hasContent = payload?.choices || payload?.candidates || payload?.delta || (typeof payload?.type === "string" && payload.type !== "error")
         if ((errObj || codeBad || envelopeBad) && !hasContent) {
           reader.cancel().catch(() => {})
           const e = asApiError(200, payload)
           if (!(e.status >= 400)) e.status = 502
-          return { reader, chunks, carry, error: e }
+          return { reader, chunks, carry, error: e, decoder }
         }
-        return { reader, chunks, carry }   // 首个真实数据帧正常 → 承诺 200 透传
+        return { reader, chunks, carry, decoder }   // 首个真实数据帧正常 → 承诺 200 透传
       }
     }
   } catch (error) {
@@ -145,23 +171,39 @@ async function sseHandshake(res, signal) {
   }
 }
 
-// 二进制直通也要能被宿主取消：底层 reader 挂上 outer signal（headers 后 ctrl 已清）
+// 二进制直通：pull 驱动（消费端要一帧才读一帧，几十 MB 的音频/视频不全量堆内存）
+// + 空闲看门狗（body 中途停住、宿主又没 abort 时不能永久挂死锁住并发槽）+ 宿主取消。
 function binaryWithAbort(res, signal) {
-  if (!res.body || !signal) return res
+  if (!res.body) return res
   const reader = res.body.getReader()
+  let idleTimer = null
+  let onAbort = null
+  const cleanup = () => {
+    if (idleTimer) { clearTimeout(idleTimer); idleTimer = null }
+    if (signal && onAbort) signal.removeEventListener("abort", onAbort)
+  }
   const stream = new ReadableStream({
     start(c) {
-      const onAbort = () => { reader.cancel().catch(() => {}); c.error(new Error("aborted")) }
-      if (signal.aborted) return onAbort()
-      signal.addEventListener("abort", onAbort, { once: true })
-      ;(async () => {
-        try {
-          while (true) { const { value, done } = await reader.read(); if (done) break; c.enqueue(value) }
-          c.close()
-        } catch (error) { c.error(error) } finally { signal.removeEventListener("abort", onAbort) }
-      })()
+      onAbort = () => { cleanup(); reader.cancel().catch(() => {}); c.error(new Error("aborted")) }
+      if (signal?.aborted) return onAbort()
+      if (signal) signal.addEventListener("abort", onAbort, { once: true })
     },
-    cancel(reason) { return reader.cancel(reason) },
+    async pull(c) {
+      let timerReject
+      const idle = new Promise((_, reject) => { timerReject = reject })
+      idleTimer = setTimeout(() => timerReject(new Error("binary idle timeout")), IDLE_TIMEOUT_MS)
+      try {
+        const { value, done } = await Promise.race([reader.read(), idle])
+        cleanup()
+        if (done) { c.close(); return }
+        c.enqueue(value)
+      } catch (error) {
+        cleanup()
+        reader.cancel().catch(() => {})
+        c.error(error)
+      }
+    },
+    cancel(reason) { cleanup(); return reader.cancel(reason) },
   })
   return new Response(stream, { status: res.status, statusText: res.statusText, headers: cleanHeaders(res.headers) })
 }
@@ -172,16 +214,19 @@ function streamWithWatchdog(res, signal, prelude = null) {
   const body = res.body
   if (!body && !prelude) return res
   const reader = prelude?.reader ?? body.getReader()
-  const decoder = new TextDecoder()
+  const decoder = prelude?.decoder ?? new TextDecoder()   // 续用握手 decoder：跨 chunk 多字节不丢
   let settled = false
   let controllerRef
   let onAbort
   let lastDataAt = Date.now()
   let carry = prelude?.carry ?? ""
   let idleReject
+  let pullResolve = null
+  let waitingPull = false
   const idlePromise = new Promise((_, reject) => { idleReject = reject })
   const watchdog = setInterval(() => {
-    if (Date.now() - lastDataAt > IDLE_TIMEOUT_MS) idleReject(new Error("upstream idle timeout"))
+    // 等消费端 pull 期间不算上游空闲（字节还在 socket 里，宿主慢不该被掐）
+    if (!waitingPull && Date.now() - lastDataAt > IDLE_TIMEOUT_MS) idleReject(new Error("upstream idle timeout"))
   }, IDLE_POLL_MS)
   const headers = cleanHeaders(res.headers)
   headers.set("content-type", res.headers.get("content-type") ?? "text/event-stream")
@@ -196,6 +241,7 @@ function streamWithWatchdog(res, signal, prelude = null) {
     cleanup()
     reader.cancel().catch(() => {})
     controllerRef?.error(new Error("aborted"))
+    const r = pullResolve; pullResolve = null; waitingPull = false; r?.()   // 唤醒等 pull 的 pump
   }
 
   const pump = async () => {
@@ -203,6 +249,13 @@ function streamWithWatchdog(res, signal, prelude = null) {
       for (const chunk of prelude?.chunks ?? []) controllerRef.enqueue(chunk)
       if (prelude?.closed) { settled = true; cleanup(); controllerRef.close(); return }
       while (true) {
+        if (settled) return
+        // 背压：队列满了就等消费端 pull，不再无界 enqueue（停滞的 SSE 不全量堆内存）
+        if (controllerRef.desiredSize !== null && controllerRef.desiredSize <= 0) {
+          await Promise.race([new Promise((r) => { pullResolve = r; waitingPull = true }), idlePromise])
+          waitingPull = false
+          if (settled) return
+        }
         const { value, done } = await Promise.race([reader.read(), idlePromise])
         if (done) { settled = true; cleanup(); controllerRef.close(); return }
         // 只有完整行才判定：把上一轮没结尾的部分拼回来
@@ -226,6 +279,7 @@ function streamWithWatchdog(res, signal, prelude = null) {
       signal?.addEventListener("abort", onAbort, { once: true })
       pump()
     },
+    pull() { const r = pullResolve; pullResolve = null; waitingPull = false; r?.() },
     cancel(reason) { settled = true; cleanup(); return reader.cancel(reason) },
   })
   return new Response(stream, { status: res.status, statusText: res.statusText, headers })
@@ -291,11 +345,17 @@ function transportError(error) {
 
 export function createRelay({ fetchImpl, getAuth, tokenOf, getHeaders = () => ({}), ttfbMs = TTFB_TIMEOUT_MS }) {
   async function rawFetch(url, init, token) {
-    const headers = new Headers(init?.headers ?? {})
-    for (const [k, v] of Object.entries(getHeaders())) headers.set(k, v)
-    if (token) headers.set("authorization", `Bearer ${token}`)
-    // 流式请求不要被我们的默认 accept 顶掉宿主的取值
-    if (!headers.has("accept")) headers.set("accept", "application/json")
+    let headers
+    try {
+      headers = new Headers(init?.headers ?? {})
+      for (const [k, v] of Object.entries(getHeaders())) headers.set(k, v)
+      if (token) headers.set("authorization", `Bearer ${token}`)
+      // 流式请求不要被我们的默认 accept 顶掉宿主的取值
+      if (!headers.has("accept")) headers.set("accept", "application/json")
+    } catch (error) {
+      // 入站头含非法值：归一成错误 Response，绝不把 TypeError 抛给宿主（铁律）
+      throw new ApiError(502, CODES.invalidRequest, `请求头不合法：${error?.message ?? error}`)
+    }
     const outer = init?.signal
     const ctrl = new AbortController()
     const onOuterAbort = () => ctrl.abort(outer.reason)
@@ -306,6 +366,12 @@ export function createRelay({ fetchImpl, getAuth, tokenOf, getHeaders = () => ({
       ctrl.signal.addEventListener("abort", () => reject(ctrl.signal.reason ?? new Error("aborted")), { once: true })
       timer = setTimeout(() => ctrl.abort(new Error("upstream TTFB timeout")), ttfbMs)
     })
+    // 预先 abort：ctrl.abort 发生在监听器挂上之前，abortPromise 永不 reject —— 立刻落定
+    if (ctrl.signal.aborted) {
+      clearTimeout(timer)
+      if (outer) outer.removeEventListener("abort", onOuterAbort)
+      throw ctrl.signal.reason ?? new Error("aborted")
+    }
     try {
       return await Promise.race([
         fetchImpl(url, { ...init, headers, signal: ctrl.signal }),
@@ -318,6 +384,26 @@ export function createRelay({ fetchImpl, getAuth, tokenOf, getHeaders = () => ({
   }
 
   return async function relay(input, init, tokenOverride) {
+    // Request 对象输入：method/headers/body/signal 全在 Request 上。init 缺省时不取出来，
+    // POST 会被当 GET 发出去（连接失败还按 GET 重试 = 双倍计费），body 里的 stream:true
+    // 也看不见（include_usage 注入失效 → 流式没有 usage 帧）。��里统一归一成 (url, init)。
+    if (typeof input !== "string" && input && typeof input.url === "string" && typeof input.method === "string") {
+      try {
+        const req = input
+        const bytes = req.body != null ? await req.arrayBuffer() : null
+        const explicit = Object.fromEntries(Object.entries(init ?? {}).filter(([, v]) => v !== undefined))
+        init = {
+          method: req.method,
+          headers: new Headers(req.headers ?? {}),
+          ...(bytes ? { body: bytes } : {}),
+          ...(req.signal ? { signal: req.signal } : {}),
+          ...explicit,
+        }
+        input = req.url
+      } catch {
+        return errorResponse(502, CODES.invalidRequest, "loader.fetch 无法读取 Request 输入")
+      }
+    }
     const raw = tokenOverride ?? (await tokenOf(await getAuth()))
     // 中文/换行/零宽字符进 header 会让 fetch 在发出前抛 TypeError（"Header 'authorization'
     // has invalid value"），连上游都碰不到，用户只看到「没有响应」。这里先净化，再判断。
@@ -349,9 +435,10 @@ export function createRelay({ fetchImpl, getAuth, tokenOf, getHeaders = () => ({
     // 流式 chat 补 stream_options.include_usage：宿主不注入时流式就没有 usage 帧，
     // usage.jsonl 缺 token、路由学习/对账失真（O13：流式才是计费真值）。new-api 认这个字段。
     let effectiveInit = init
-    if (String(init?.method ?? "").toUpperCase() === "POST" && path.endsWith("/chat/completions") && typeof init?.body === "string") {
+    const reqBodyText = bodyToText(init?.body)
+    if (String(init?.method ?? "").toUpperCase() === "POST" && path.endsWith("/chat/completions") && reqBodyText) {
       try {
-        const parsed = JSON.parse(init.body)
+        const parsed = JSON.parse(reqBodyText)
         if (parsed?.stream === true && parsed?.stream_options?.include_usage !== true) {
           const headers = new Headers(init.headers ?? {})
           headers.delete("content-length")
@@ -369,6 +456,7 @@ export function createRelay({ fetchImpl, getAuth, tokenOf, getHeaders = () => ({
       } catch (error) {
         lastError = error
         // 只对 GET 的连接层失败重试一次；POST 重发 = 双倍计费；超时也不重试（可能已在计费）
+        if (error?.status) break   // 已归一的业务/请求错误：重试无意义
         const isGet = String(init?.method ?? "GET").toUpperCase() === "GET"
         const msg = String(error?.message ?? "")
         const aborted = init?.signal?.aborted || /abort/i.test(msg)
@@ -378,7 +466,7 @@ export function createRelay({ fetchImpl, getAuth, tokenOf, getHeaders = () => ({
       }
     }
     // 连不上 / 超时：永远是 Response，交给宿主按状态码处置（503/504 都是 temporary）
-    if (!res) return errorResponseOf(transportError(lastError))
+    if (!res) return errorResponseOf(lastError?.status ? lastError : transportError(lastError))
 
     if (path.endsWith("/models")) {
       if (!res.ok) {

@@ -36,19 +36,21 @@ export const CrowLLMPlugin = async (input = {}, options = {}) => {
 
   // 控制台会话：账号里存的可能是 sk- key、15 分钟的 access_token（JWT）、
   // 或长期刷新 Cookie。后两者统一交给 session 换成还活着的 access_token 再打 /api/*。
-  let sessionRef = null
-  let sessionFor = ""
+  // 按凭据缓存会话（LRU 上限 8）：多账号交替调用不再每次重建、反复重铸轮换
+  const sessions = new Map()
   async function consoleTokenProvider({ credential, force = false } = {}) {
     const cred = String(credential ?? "").trim()
     if (!cred) throw new Error("这个账号没有控制台凭据（只有 sk- key）")
-    // 只在凭据变化时重建会话：轮换在 session 内存 + credstore 里跟踪。
-    // 此前按「盘上最新值」判相等，落盘一失败就每次重建、反复重铸（实测 3 次调用 3 次刷新）。
-    if (!sessionRef || sessionFor !== cred) {
-      sessionRef = createConsoleSession({ credential: cred, fetchImpl, base: BASE, log: logger, credPath })
-      sessionFor = cred
-      logger(`console session mode: ${sessionRef.mode}`, "debug")
+    let session = sessions.get(cred)
+    if (session) {
+      sessions.delete(cred); sessions.set(cred, session)   // LRU touch
+    } else {
+      session = createConsoleSession({ credential: cred, fetchImpl, base: BASE, log: logger, credPath })
+      sessions.set(cred, session)
+      if (sessions.size > 8) sessions.delete(sessions.keys().next().value)
+      logger(`console session mode: ${session.mode}`, "debug")
     }
-    return sessionRef.accessToken({ force })
+    return session.accessToken({ force })
   }
 
   const consoleClient = createConsole({ fetchImpl, base: BASE, tokenProvider: consoleTokenProvider })
@@ -61,8 +63,10 @@ export const CrowLLMPlugin = async (input = {}, options = {}) => {
   // models() 把自己收到的 auth 留作兜底，否则首次目录按「无分组」加载并缓存 10 分钟，
   // free 账号会看到全部 pro-only 模型（实测 96 of 96 而不是 24）。
   let modelsAuthHint = null
-  async function accountGroup() {
-    const auth = (await authOrNull()) ?? modelsAuthHint
+  async function accountGroup(explicitAuth = null) {
+    // 显式 auth 优先：provider.models 收到的 auth 才是本次目录的主人，
+    // 全局 getAuthRef 最后写入者可能是【别的账号】（多账号竞态串组）
+    const auth = explicitAuth ?? (await authOrNull()) ?? modelsAuthHint
     const token = auth ? consoleOf(auth) : ""
     if (!token) return ""
     const fp = fingerprint(token)
@@ -105,11 +109,13 @@ export const CrowLLMPlugin = async (input = {}, options = {}) => {
     if (unitChecked) return
     unitChecked = true
     const ctrl = new AbortController()
-    const timer = setTimeout(() => ctrl.abort(new Error("status timeout")), 10_000)
+    let timerReject
+    const guard = new Promise((_, reject) => { timerReject = reject })
+    const timer = setTimeout(() => { ctrl.abort(new Error("status timeout")); timerReject(new Error("status timeout")) }, 10_000)
     try {
-      const res = await fetchImpl(`${BASE}/api/status`, { headers: { "user-agent": USER_AGENT, accept: "application/json" }, signal: ctrl.signal })
+      const res = await Promise.race([fetchImpl(`${BASE}/api/status`, { headers: { "user-agent": USER_AGENT, accept: "application/json" }, signal: ctrl.signal }), guard])
       if (!res.ok) return
-      const body = await res.json().catch(() => null)
+      const body = await Promise.race([res.json(), guard]).catch(() => null)
       const unit = Number(body?.data?.quota_per_unit ?? NaN)
       if (Number.isFinite(unit) && unit > 0 && unit !== QUOTA_PER_UNIT) {
         logger(`⚠ site quota_per_unit is ${unit}, plugin uses ${QUOTA_PER_UNIT}: 美元换算会偏 ${(QUOTA_PER_UNIT / unit).toFixed(3)}×，请更新 provider.mjs`, "warn")
@@ -119,29 +125,38 @@ export const CrowLLMPlugin = async (input = {}, options = {}) => {
 
   // 「控制台令牌」登录方式把令牌存成账号 key，真正的 sk- key 第一次用到时才换（同进程内缓存）
   const derivedKeys = new Map()
+  const keyInflight = new Map()   // 并发 loader 只换一次 key：ensureKey「��不到就新建」并发会建出重复 key
   async function resolveApiKey(auth) {
     const raw = apiKeyOf(auth)   // 已剔除 Bearer 前缀与不能进 header 的字符
     if (raw && /^sk-/i.test(raw)) return raw
     const token = consoleOf(auth)
     if (!token) return ""
-    if (derivedKeys.has(token)) return derivedKeys.get(token)
+    const hit = derivedKeys.get(token)
+    if (hit && Date.now() - hit.at < 600_000) return hit.key   // TTL：吊销的 key 10 分钟内自愈
+    if (keyInflight.has(token)) return keyInflight.get(token)
     // 盘上留着一份之前换出来的 sk- key：控制台过期时聊天不能跟着挂
     const saved = latestDerivedKey(token, credPath)
-    try {
-      const made = await consoleClient.ensureKey({ token, name: KEY_NAME })
-      derivedKeys.set(token, made.key)
-      saveDerivedKey(token, made.key, credPath)
-      logger(`swapped a console token for ${made.created ? "a new" : "an existing"} sk- key`, "debug")
-      return made.key
-    } catch (error) {
-      if (error?.status === 401) derivedKeys.delete(token)
-      if (saved) {
-        derivedKeys.set(token, saved)
-        logger(`console unavailable (${error?.status ?? "?"}): falling back to the saved sk- key`, "debug")
-        return saved
+    const p = (async () => {
+      try {
+        const made = await consoleClient.ensureKey({ token, name: KEY_NAME })
+        derivedKeys.set(token, { at: Date.now(), key: made.key })
+        saveDerivedKey(token, made.key, credPath)
+        logger(`swapped a console token for ${made.created ? "a new" : "an existing"} sk- key`, "debug")
+        return made.key
+      } catch (error) {
+        if (error?.status === 401) derivedKeys.delete(token)
+        if (saved) {
+          derivedKeys.set(token, { at: Date.now(), key: saved })
+          logger(`console unavailable (${error?.status ?? "?"}): falling back to the saved sk- key`, "debug")
+          return saved
+        }
+        throw error
+      } finally {
+        keyInflight.delete(token)
       }
-      throw error
-    }
+    })()
+    keyInflight.set(token, p)
+    return p
   }
 
   // loader 与工具共用：拿当前账号（宿主保证在账号作用域里）
@@ -218,7 +233,11 @@ export const CrowLLMPlugin = async (input = {}, options = {}) => {
         // undici 就在发出前抛 TypeError，上游压根没被碰到，用户只看到「没有响应」。
         // 这里永远给宿主一个 header 安全的字符串，真正的 key 由 relay 自己带。
         const base = { baseURL: API_BASE, headers: { "user-agent": USER_AGENT } }
-        const auth = await getAuth()
+        let auth
+        try { auth = await getAuth() } catch (error) {
+          // 宿主存储抖动：loader 必须返回可用 fetch（错误 Response），绝不抛
+          return { ...base, apiKey: "console-unreachable", fetch: () => errorResponse(503, "upstream_error", `CrowLLM 账号读取失败：${error?.message ?? error}（稍后重试，账号不会被标成退出登录）`, { "x-magpie-sign-in": "kept" }) }
+        }
         let key = ""
         try {
           key = await resolveApiKey(auth)
@@ -249,14 +268,21 @@ export const CrowLLMPlugin = async (input = {}, options = {}) => {
       },
       async usage(getAuth, provider, opts = {}) {
         verifyQuotaUnit().catch(() => {})
-        return usageReader.read(getAuth, provider, opts)
+        try {
+          return await usageReader.read(getAuth, provider, opts)
+        } catch (error) {
+          return { plan: "", user: "", windows: [], error: `CrowLLM 额度读取失败：${error?.message ?? error}`, signIn: "kept" }
+        }
       },
 
       checkin: createCheckinHook({ consoleClient, runner, log: logger }),
 
       // 卡片动作：只在用户点的时候跑，绝不自动
       async action(getAuth, _provider, { id, signal } = {}) {
-        const auth = await getAuth()
+        let auth
+        try { auth = await getAuth() } catch (error) {
+          return { message: `账号读取失败：${error?.message ?? error}` }
+        }
         const token = consoleOf(auth)
         const open = (url) => ({ url })
         if (id === "open_crew") return open(`${BASE}/crew`)
@@ -290,7 +316,8 @@ export const CrowLLMPlugin = async (input = {}, options = {}) => {
       id: PROVIDER,
       async models(_provider, { auth } = {}) {
         if (auth) modelsAuthHint = auth
-        const live = await catalog.read()
+        const group = await accountGroup(auth ?? null)
+        const live = await catalog.read(group)
         if (live && Object.keys(live).length > 0) return live
         // 目录拉不到时用生成表（含真实 context/模态，不是占位）；标记 fellBack 让宿主短缓存
         const fallback = modelsForProvider()

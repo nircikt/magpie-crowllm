@@ -13,24 +13,35 @@ import { USER_AGENT } from "./provider.mjs"
 
 export function createConsole({ fetchImpl = globalThis.fetch, base = "https://crowllm.com", tokenProvider = null, timeoutMs = TIMEOUT_MS } = {}) {
   async function attempt(method, path, { token, body, signal, timeoutMs: perCall = timeoutMs } = {}) {
+    // 预先 abort：立刻落定，别等超时（监听器挂在已 abort 的 signal 上永不触发）
+    if (signal?.aborted) throw new ConsoleError(0, `CrowLLM 控制台调用已取消：${signal.reason?.message ?? "aborted"}`)
     const headers = { "content-type": "application/json", "user-agent": USER_AGENT, "cache-control": "no-store" }
     if (token) headers.authorization = `Bearer ${token}`
     const ctrl = new AbortController()
     const onAbort = () => ctrl.abort(signal?.reason)
-    if (signal?.aborted) ctrl.abort(signal.reason)
-    else if (signal) signal.addEventListener("abort", onAbort, { once: true })
-    const timer = setTimeout(() => ctrl.abort(new Error("console timeout")), perCall)
+    if (signal) signal.addEventListener("abort", onAbort, { once: true })
+    // ��主 fetchImpl 可能吞 AbortSignal（relay 同款防御）：超时不能只靠 abort 生效，
+    // 必须 Promise.race 兜底，否则上游挂死时这里永久不落地，吊死目录/额度/签到。
+    let timerReject
+    const guard = new Promise((_, reject) => { timerReject = reject })
+    const timer = setTimeout(() => {
+      ctrl.abort(new Error("console timeout"))
+      timerReject(new Error("console timeout"))
+    }, perCall)
     let res
     let text = ""
     try {
-      res = await fetchImpl(base + path, {
-        method,
-        headers,
-        body: body === undefined ? undefined : JSON.stringify(body),
-        signal: ctrl.signal,
-      })
-      // body 读取也在同一超时内：headers 到了 body 挂死不能无限等（P1 实测复现）
-      text = await res.text()   // 不吞错：abort/断流要传播到 catch 归一成 ConsoleError
+      res = await Promise.race([
+        fetchImpl(base + path, {
+          method,
+          headers,
+          body: body === undefined ? undefined : JSON.stringify(body),
+          signal: ctrl.signal,
+        }),
+        guard,
+      ])
+      // body 读取也在同一超时里：headers 到了 body 挂死不能无限等（P1 实测复现）
+      text = await Promise.race([res.text(), guard])   // 不吞错：abort/断流要传播到 catch
     } catch (error) {
       throw new ConsoleError(0, `CrowLLM 控制台不可达：${error?.message ?? error}`)
     } finally {
@@ -117,7 +128,11 @@ export function createConsole({ fetchImpl = globalThis.fetch, base = "https://cr
 
     // 复用同名/最新有效 key，没有就建一条并取明文。返回 { key, id, name, created }
     async ensureKey({ token, signal, name = "magpie" } = {}) {
-      const usable = (t) => t && t.status === 1 && !(t.expired_time > 0 && t.expired_time * 1000 < Date.now())
+      // 选 key 需要真能调：限定模型的 key 会 403，remain_quota=0 的非无限 key 会额度不足
+      const usable = (t) => t && t.status === 1
+        && !(t.expired_time > 0 && t.expired_time * 1000 < Date.now())
+        && (t.unlimited_quota === true || Number(t.remain_quota ?? 0) > 0)
+        && !t.model_limits_enabled
       const tokens = await this.listTokens({ token, signal })
       const named = tokens.filter((t) => usable(t) && t.name === name)
       const pick = (named.length ? named : tokens.filter(usable))

@@ -49,25 +49,41 @@ function readForWrite(path) {
   }
 }
 
-// 跨进程互斥：O_EXCL 锁文件 + pid/时间戳，>10s 或 pid 已死视为陈旧可抢。
+// 跨进程互斥：O_EXCL 锁文件 + pid/时间戳/随机令牌，>10s 或 pid 已死视为陈旧可抢。
+// 拿不到锁必须等（有界），不能裸跑临界区 —— read-modify-write 全量覆盖会丢别的账号的活链。
+// 释放时只删【自己写的】锁：抢锁后原持有者的 finally 若无条件 unlink，会删掉新持有者的锁。
+const LOCK_WAIT_MS = 5_000
+const LOCK_POLL_MS = 40
+const sleepSync = (ms) => { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms) }
 function withLock(path, fn) {
   const lock = `${path}.lock`
+  const token = `${process.pid} ${Date.now()} ${Math.random().toString(36).slice(2)}`
   const tryAcquire = () => {
-    try { writeFileSync(lock, `${process.pid} ${Date.now()}`, { flag: "wx" }); return true }
+    try { writeFileSync(lock, token, { flag: "wx" }); return true }
     catch { return false }
   }
-  if (!tryAcquire()) {
-    let stale = false
+  const isStale = () => {
     try {
       const [pid, ts] = readFileSync(lock, "utf8").trim().split(/\s+/).map(Number)
-      const age = Date.now() - (ts || 0)
       let alive = false
       try { process.kill(pid, 0); alive = true } catch { alive = false }
-      stale = age > 10_000 || !alive
-    } catch { stale = true }
-    if (stale) { try { unlinkSync(lock) } catch {} ; tryAcquire() }
+      return Date.now() - (ts || 0) > 10_000 || !alive
+    } catch { return true }
   }
-  try { return fn() } finally { try { unlinkSync(lock) } catch {} }
+  let acquired = tryAcquire()
+  if (!acquired) {
+    const deadline = Date.now() + LOCK_WAIT_MS
+    while (Date.now() < deadline) {
+      if (isStale()) { try { unlinkSync(lock) } catch { /* 别人可能刚抢走 */ } }
+      if (tryAcquire()) { acquired = true; break }
+      sleepSync(LOCK_POLL_MS)
+    }
+  }
+  // 5s 还拿不到：放弃这次落盘（内存里已是最新值，下次写入会带上），绝不裸跑临界区
+  if (!acquired) return undefined
+  try { return fn() } finally {
+    try { if (readFileSync(lock, "utf8") === token) unlinkSync(lock) } catch { /* 锁已是别人的/没了 */ }
+  }
 }
 
 // latest(path, credential) → 这枚凭据对应的最新刷新 Cookie（没有就返回 ""）
@@ -94,7 +110,8 @@ export function saveRefresh(credential, refresh, path = DEFAULT_CRED_PATH, minte
   const value = String(refresh ?? "").trim()
   if (!value) return
   return writeEntry(credential, { refresh: value, mintedAt }, path, (old) => {
-    if (old?.refresh && Number(old?.mintedAt ?? 0) > mintedAt) return { ...old, updatedAt: new Date().toISOString() }
+    // 拒绝旧铸造时刻覆盖时【不要】bump updatedAt：那会给死链续命，挤掉活跃账号的条目
+    if (old?.refresh && Number(old?.mintedAt ?? 0) > mintedAt) return { ...old }
     return null
   })
 }

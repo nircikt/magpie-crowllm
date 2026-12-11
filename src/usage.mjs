@@ -33,9 +33,13 @@ export function createUsageReader({ fetchImpl = globalThis.fetch, consoleClient,
     const signal = options?.signal
     const who = whoOf(auth)
     const now = Date.now()
+    // 订阅缓存按账号隔离：失败回退绝不返回【别的账号】的订阅（串卡会误判 broke）
+    let subsOk = false
     const subsP = subsCache.value && subsCache.by === who && now - subsCache.at < 600_000
-      ? Promise.resolve(subsCache.value)
-      : consoleClient.subscriptionSelf({ token, signal }).then((v) => { subsCache = { at: Date.now(), by: who, value: v }; return v }).catch(() => subsCache.value)
+      ? Promise.resolve(subsCache.value).then((v) => { subsOk = true; return v })
+      : consoleClient.subscriptionSelf({ token, signal })
+        .then((v) => { subsOk = true; subsCache = { at: Date.now(), by: who, value: v }; return v })
+        .catch(() => { subsOk = subsCache.by === who && subsCache.value != null; return subsOk ? subsCache.value : null })
     const [self, subs] = await Promise.all([
       consoleClient.self({ token, signal }).catch((e) => ({ __error: e })),
       subsP,
@@ -61,8 +65,8 @@ export function createUsageReader({ fetchImpl = globalThis.fetch, consoleClient,
       .filter((s) => s && s.status === "active" && (Number(s.end_time ?? 0) * 1000 > Date.now()))
       .sort((a, b) => Number(b.amount_total ?? 0) - Number(a.amount_total ?? 0))[0]
     // 厂商明确报「钱包 0 + 赠金 0 + 无有效订阅」= 耗尽：给 used:100 让路由排后。
-    // 其余情况一律省略 used（未知 ≠ 0，绝不填 0）。
-    const broke = wallet === 0 && gift === 0 && !active
+    // 订阅没拿到（5xx/超时）≠ 没有订阅 —— 纯订阅账号会被误判耗尽排到队尾（未知 ≠ 0）。
+    const broke = subsOk && wallet === 0 && gift === 0 && !active
     windows.push({
       name: "钱包",
       ...(broke ? { used: 100 } : {}),
@@ -94,14 +98,20 @@ export function createUsageReader({ fetchImpl = globalThis.fetch, consoleClient,
     const key = apiKeyOf(auth)   // 已剔除 Bearer 前缀与不能进 header 的字符
     if (!key) return null
     const ctrl = new AbortController()
-    const timer = setTimeout(() => ctrl.abort(new Error("billing timeout")), TIMEOUT_MS)
+    // 宿主 fetchImpl 可能吞 AbortSignal：race 兜底，别让账单读取永久挂死
+    let timerReject
+    const guard = new Promise((_, reject) => { timerReject = reject })
+    const timer = setTimeout(() => { ctrl.abort(new Error("billing timeout")); timerReject(new Error("billing timeout")) }, TIMEOUT_MS)
     try {
-      const res = await fetchImpl(`${API_BASE}/dashboard/billing/subscription`, {
-        headers: { authorization: `Bearer ${key}`, "user-agent": USER_AGENT, accept: "application/json" },
-        signal: ctrl.signal,
-      })
+      const res = await Promise.race([
+        fetchImpl(`${API_BASE}/dashboard/billing/subscription`, {
+          headers: { authorization: `Bearer ${key}`, "user-agent": USER_AGENT, accept: "application/json" },
+          signal: ctrl.signal,
+        }),
+        guard,
+      ])
       if (!res.ok) return null
-      const sub = await res.json().catch(() => null)
+      const sub = await Promise.race([res.json(), guard]).catch(() => null)
       const hard = Number(sub?.hard_limit_usd ?? sub?.system_hard_limit_usd ?? NaN)
       if (!Number.isFinite(hard)) return null
       return {
@@ -128,6 +138,7 @@ export function createUsageReader({ fetchImpl = globalThis.fetch, consoleClient,
   let cachedBy = ""
   let cachedValue = null
   let failedAt = 0
+  let failedBy = ""
 
   async function readInner(getAuth, _provider, options = {}) {
       const auth = await getAuth()
@@ -135,8 +146,12 @@ export function createUsageReader({ fetchImpl = globalThis.fetch, consoleClient,
         const who = whoOf(auth)
         const now = Date.now()
         if (cachedValue && cachedBy === who && now - cachedAt < OK_TTL) return cachedValue
-        // 刚失败过：别再打站点（但 401 必须立刻反映）
-        if (cachedValue && cachedBy === who && failedAt && now - failedAt < FAIL_TTL) return cachedValue
+        // 刚失败过：别再打站点（但 401 必须立刻反映）。冷启动无旧值也要节流，
+        // 否则站点不可达期间每次卡片刷新都真打两个上游接口（FAIL_TTL 形同虚设）。
+        if (failedBy === who && failedAt && now - failedAt < FAIL_TTL) {
+          if (cachedValue && cachedBy === who) return cachedValue
+          return { plan: "", user: who, windows: [], error: "CrowLLM 控制台暂时不可达（刚才失败过，5 秒内不重试）", signIn: "kept", actions: ACTIONS }
+        }
         try {
           const value = await viaConsole(auth, options)
           cachedValue = value
@@ -145,7 +160,7 @@ export function createUsageReader({ fetchImpl = globalThis.fetch, consoleClient,
           failedAt = 0
           return value
         } catch (error) {
-          if (error?.status !== 401) failedAt = now
+          if (error?.status !== 401) { failedAt = now; failedBy = who }
           if (error?.status === 401) {
             // 控制台令牌过期 ≠ sk- key 失效：保留账号，只提示重新贴令牌
             return {
@@ -183,13 +198,20 @@ export function createUsageReader({ fetchImpl = globalThis.fetch, consoleClient,
       const who = whoOf(auth)
       const now = Date.now()
       if (billingCache.value && billingCache.by === who && now - billingCache.at < OK_TTL) return billingCache.value
-      if (billingCache.value && billingCache.by === who && billingCache.failedAt && now - billingCache.failedAt < FAIL_TTL) return billingCache.value
+      // 冷启动失败也节流（此前守卫要求必须有旧值，首次失败后每次刷新都真打站点）
+      if (billingCache.by === who && billingCache.failedAt && now - billingCache.failedAt < FAIL_TTL) {
+        return billingCache.value ?? {
+          plan: "", user: who, windows: [],
+          error: "CrowLLM 账单端点暂时不可达（刚才失败过，5 秒内不重试）：聊天不受影响（sk- key 与控制台独立）",
+          actions: ACTIONS,
+        }
+      }
       const billing = await viaBillingApi(auth)
       if (billing) {
         billingCache = { at: now, by: who, value: billing, failedAt: 0 }
         return billing
       }
-      billingCache.failedAt = now
+      billingCache = { ...billingCache, by: who, failedAt: now }
       return {
         plan: "",
         user: whoOf(auth),

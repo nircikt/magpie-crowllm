@@ -235,7 +235,7 @@ export function createTools({ consoleClient, catalog, runner, storePath = DEFAUL
         const { acc, accounts } = account(args?.account)
         if (!acc) return noAccount(args?.account, accounts)
         if (!acc.consoleToken) return { ok: false, error: NO_CONSOLE }
-        const maxSpins = Math.min(10, Math.max(1, Number(args?.max_spins ?? 10) || 10))
+        const maxSpins = Math.floor(Math.min(10, Math.max(1, Number(args?.max_spins ?? 10) || 10)))   // 小数会多转一轮
         try {
           const result = await runner.run({ token: acc.consoleToken, signal: ctx.abort, maxSpins })
           return { ok: true, ...result, summary: runner.summarize(result, whoOf(acc.auth)) }
