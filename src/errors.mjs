@@ -40,32 +40,43 @@ export function errorResponse(status, code, message, headers = {}) {
 // 实测（2026-12-11 真 key）：pro-only 模型回 `503 No provider is serving <id> for your plan right now. Try again later.`
 // 文案带 Try again later → 归「容量不足」（CAPACITY，503 + kept，可重试），不搁置模型、也不动账号。
 // 「这个账号能不能用这个模型」由目录按 enable_groups 过滤决定，不靠这条错误猜。
-const MODEL_ONLY = /model_not_found|model_not_support|unsupported_model|模型不存在|模型不支持|model is not available|not available for (?:this|your) (?:group|plan)|no such model/i
+const MODEL_ONLY = /model_not_found|model_not_support|unsupported_model|模型不存在|模型不支持|model is not available|no such model/i
 // 上游过载/容量不足：可重试，不搁置模型、不动账号
 // 「too many requests」是限流（每人/每分钟窗口），不是容量不足：它走 429 + 短 retry-after，
 // 让宿主快速重试，而不是把它当 503 去搁置 provider。
-const CAPACITY = /no available channel|无可用渠道|overloaded|system busy|lane is busy|capacity|繁忙|排队|service unavailable|no provider is serving .* right now/i
+// 注意：裸词 capacity 会误伤「request exceeds the capacity of the context window」（400，
+// 重试必败）——只认服务端容量语境的词组。
+const CAPACITY = /no available channel|无可用渠道|overloaded|system busy|lane is busy|at capacity|over capacity|server capacity|capacity limit|繁忙|排队|service unavailable|no provider is serving .* right now/i
+// 计划/分组不够（403 "not available for your plan"）：账号级问题，换号可能就好，
+// 不该按 404 搁置模型（多账号时别的账号能用）。
+const PLAN_GATE = /not available for (?:this|your) (?:group|plan)|requires (?:a )?(?:pro|premium|paid) (?:plan|group|subscription)|upgrade your plan/i
 // 真正的账号级认证失败 —— 必须精确，且通常来自鉴权检查
 const AUTH_FAIL = /api key is not valid|invalid[_ ]?api[_ ]?key|invalid_token|invalid_grant|AUTH_UNAUTHORIZED|token已失效|登录已过期|sign in again/i
 // 欠费/额度 —— 转 429 让宿主换号（文案命中 credit 类词）
-const CREDIT = /insufficient_(?:balance|credit|quota|funds)|quota_exceeded|balance_(?:exhausted|depleted|low|insufficient)|model_requires_credits|积分不足|欠费|余额不足|额度不足/i
+const CREDIT = /insufficient_(?:balance|credit|quota|funds)|quota_exceeded|quota is exhausted|exceeded your current quota|billing_hard_limit|balance_(?:exhausted|depleted|low|insufficient)|model_requires_credits|arrearage|积分不足|欠费|余额不足|额度不足/i
 
 // 先模型级、后账号级、再额度、最后服务端错误
 export function asApiError(status, payload) {
-  const code = String(payload?.code ?? payload?.error?.code ?? payload?.error_code ?? "")
-  const msg = String(payload?.message ?? payload?.error?.message ?? payload?.error_msg ?? "")
+  // error.type 也是业务码（OpenAI 的 insufficient_quota 就放在 type 里）
+  const code = String(payload?.code ?? payload?.error?.code ?? payload?.error_code ?? payload?.error?.type ?? "")
+  const msg = String(payload?.message ?? payload?.error?.message ?? payload?.error_msg ?? (typeof payload?.error === "string" ? payload.error : "") ?? "")
 
+  if (PLAN_GATE.test(msg))
+    return new ApiError(403, CODES.modelUnavailable, msg, { kept: true })
   if (MODEL_ONLY.test(code) || MODEL_ONLY.test(msg))
     return new ApiError(404, CODES.modelUnavailable, msg || "模型不可用")
 
   // 认证失败：CrowLLM 对无效 key 有时回 401、有时回 **429**（实测 /v1/chat/completions 回
   // 429 + "This API key is not valid."），文案比状态码可靠，所以先按文案判、只在这几个码上认。
+  // 文案优先、不限状态码：站点会用 200 信封 / 429 说「key 无效 / AUTH_UNAUTHORIZED」
   const authSaid = AUTH_FAIL.test(code) || AUTH_FAIL.test(msg)
-  if (authSaid && (status === 401 || status === 429 || status === 403))
+  if (authSaid)
     return new ApiError(401, CODES.sessionExpired, msg || "API key 无效或已停用")
   // 401 但文案里没有任何认证信号（Cloudflare/代理的 HTML 401、网关抖动）→ 保留账号
+  // 401 但没有认证信号（Cloudflare/代理 HTML、网关抖动）：保留账号。
+  // 真认证失败的文案一定命中 AUTH_FAIL（站点实测两种形状都命中），不靠「有没有文案」猜。
   if (status === 401)
-    return new ApiError(401, CODES.sessionExpired, msg || "API key 无效或已停用", { kept: !msg })
+    return new ApiError(401, CODES.sessionExpired, msg || "API key 无效或已停用", { kept: true })
 
   // 上游过载：503 可重试，绝不判账号/模型
   if (CAPACITY.test(code) || CAPACITY.test(msg))
@@ -81,7 +92,8 @@ export function asApiError(status, payload) {
   }
 
   if (status >= 500) return new ApiError(status, CODES.upstream, msg || "上游错误")
-  return new ApiError(status || 502, code || CODES.invalidRequest, msg || "请求失败")
+  // 错误信封绝不带 2xx 出去（200 + {error:"…"} 的字符串形态也要归一成真实错误）
+  return new ApiError(status >= 400 ? status : 502, code || CODES.invalidRequest, msg || "请求失败")
 }
 
 // 把 ApiError 转成 Response（429 自动带 retry-after）

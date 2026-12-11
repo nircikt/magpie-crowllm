@@ -1,6 +1,6 @@
 # magpie-crowllm
 
-把 [CrowLLM](https://crowllm.com) 接进 magpie：**一个 provider 反代 + 6 个工具 + 自动领奖**。
+把 [CrowLLM](https://crowllm.com) 接进 magpie：**一个 provider 反代 + 7 个工具 + 自动领奖**。
 
 CrowLLM 是 new-api 系的聚合站（144 个模型，20 个免费），前端是重度定制的 React SPA。这个插件把它的
 `/v1/*` 原样反代给 magpie 的模型选择器用，同时把控制台侧的额度、API key 管理和 **Crew 每日活动**

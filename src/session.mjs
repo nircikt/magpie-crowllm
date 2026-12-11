@@ -61,6 +61,7 @@ export function createConsoleSession({
   log = () => {},
   persist = null,
   credPath = undefined,
+  timeoutMs = TIMEOUT_MS,
 } = {}) {
   let raw = String(credential ?? "").trim()
   // 站点会把还没轮换的旧值作废：只要本机记过更新的一枚，就用它
@@ -72,22 +73,24 @@ export function createConsoleSession({
   const expired = (at = expiresAt) => (at > 0 ? at - LEAD_MS <= now() : true)
 
   // 一次刷新 = 一次轮换：一定要落盘，不管调用方是谁
-  const persistRotated = async (value) => {
+  const persistRotated = async (value, mintedAt) => {
     try {
       if (persist) await persist(value)
-      else saveRefresh(raw, value, credPath)
+      else saveRefresh(raw, value, credPath, mintedAt)
     } catch (error) {
       log(`could not persist the rotated cookie: ${error?.message ?? error}`, "debug")
     }
   }
 
   async function mintOnce(cookieValue, { signal } = {}) {
+    const mintedAt = Date.now()   // 铸造时刻：落盘时用来拒绝「先铸后写」的旧值覆盖
     const ctrl = new AbortController()
     const onAbort = () => ctrl.abort(signal?.reason)
     if (signal?.aborted) ctrl.abort(signal.reason)
     else if (signal) signal.addEventListener("abort", onAbort, { once: true })
-    const timer = setTimeout(() => ctrl.abort(new Error("refresh timeout")), TIMEOUT_MS)
+    const timer = setTimeout(() => ctrl.abort(new Error("refresh timeout")), timeoutMs)
     let res
+    let text = ""
     try {
       res = await fetchImpl(`${base}${REFRESH_PATH}`, {
         method: "POST",
@@ -102,13 +105,14 @@ export function createConsoleSession({
         body: "{}",
         signal: ctrl.signal,
       })
+      // body 也在同一个超时里：headers 到了 body 挂死不能无限等（P1 实测）
+      text = await res.text()   // 不吞错：abort/断流要传播到 catch 归一��� ConsoleError
     } catch (error) {
       throw new ConsoleError(0, `CrowLLM 刷新会话不可达：${error?.message ?? error}`)
     } finally {
       clearTimeout(timer)
       if (signal) signal.removeEventListener("abort", onAbort)
     }
-    const text = await res.text().catch(() => "")
     let payload = null
     try { payload = text ? JSON.parse(text) : null } catch { payload = null }
     if (!res.ok) {
@@ -123,7 +127,7 @@ export function createConsoleSession({
     if (rotated && rotated !== cookieValue) {
       refresh = rotated
       // 旧值很快失效，必须把最新那枚留给下一次（跨重启、跨进程）
-      await persistRotated(rotated)
+      await persistRotated(rotated, mintedAt)
       log("refreshed the console session cookie (rotated)", "debug")
     } else {
       refresh = cookieValue
@@ -159,7 +163,9 @@ export function createConsoleSession({
       throw new ConsoleError(401, "控制台会话已过期：这个账号存的是 15 分钟的访问令牌，过期后要重新登录（换成刷新 Cookie 就永久自动续期）")
     }
     if (!inflight) {
-      inflight = mint({ signal }).finally(() => { inflight = null })
+      // 不带调用方 signal：A 取消不能连坐同时等这枚令牌的 B（额度卡片/签到）；
+      // 刷新自身有 20s 超时兜底。
+      inflight = mint({}).finally(() => { inflight = null })
     }
     return inflight
   }

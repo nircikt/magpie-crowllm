@@ -23,10 +23,12 @@ export function consoleOf(auth) {
   return isConsoleToken(k) ? k : ""
 }
 
+// 下限与 session.isRefreshCookieValue 统一为 16：否则 16–23 位的合法刷新 Cookie
+// 能过登录校验却被 consoleOf 拒收 → loader 401「先登录」的静默失效（0.3.2 修）。
 export function isConsoleToken(v) {
   const s = String(v ?? "").trim()
   if (!s || /^sk-/i.test(s)) return false
-  if (s.length < 24) return false
+  if (s.length < 16) return false
   return !HAS_UNSAFE.test(s)   // 含中文/空白/换行的不是令牌，是粘错了
 }
 
@@ -60,7 +62,8 @@ export function accountRecord({ key, consoleToken, user, savedAt = new Date().to
 }
 
 export function successOf(record) {
-  return { type: "success", ...record }
+  // type 最后写：record 里若带 type:"api" 不能盖掉 success（BUG#3）
+  return { ...record, type: "success" }
 }
 
 export function failedOf(error) {
@@ -84,8 +87,7 @@ export function looksLikeConsoleToken(v) {
 //   TypeError: Header 'authorization' has invalid value
 // 实测事故（2026-12-11 GUI）：登录框里粘进了一句中文，32 个字符通过了「长度 ≥ 12」的
 // 宽松校验，存成账号 key，于是所有模型都报上面那句错。凡要进 header 的 key 一律先过这里。
-const UNSAFE_HEADER = /[^\x21-\x7e]/g
-const HAS_UNSAFE = /[^\x21-\x7e]/   // 不带 g，避免 lastIndex 抖动
+const HAS_UNSAFE = /[^\x21-\x7e]/   // 绝不带 g：.test 的 lastIndex 抖动会让坏 key 交替漏判（实测）
 
 // 粘带的首尾空格/换行、网页里常见的零宽字符，都可以安全去掉；
 // 但**正文里出现中文/其它非 latin1 字符，就说明这不是 key，整条判定为无效**（返回空串），
@@ -96,7 +98,7 @@ export function headerSafe(v) {
     .replace(/[\u200b-\u200f\ufeff]/g, "")   // 零宽/BOM
     .replace(/\s+/g, "")                     // key 里不会有空白
   if (!s) return ""
-  return UNSAFE_HEADER.test(s) ? "" : s
+  return HAS_UNSAFE.test(s) ? "" : s
 }
 
 // 反代真正用的 key：去掉 Bearer 前缀与一切不可能进 header 的字符

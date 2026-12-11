@@ -75,6 +75,13 @@ export function modelEntry(row, { dynamic = false } = {}) {
     attachment,
     free: row.free === true,          // 免费货架：按量/按次都为 0 且属 free 组
     ...(cost ? { cost } : {}),
+    // 站点倍率（magpie 额外字段 rate）：画倍率条用
+    ...(row.ratio > 0 ? { rate: row.ratio } : {}),
+    // 按次计费（quota_type=1）：ratio=0 但 price>0，$/次；cost 的 $/1M 形状表达不了
+    ...(row.price > 0 && !(row.ratio > 0) && !row.free ? { costPerCallUsd: row.price } : {}),
+    ...(row.structured ? { structuredOutput: true } : {}),
+    // 24h 健康度（定价表实测统计）：免费模型成功率 68–98% 不等，选模型急需
+    ...(row.successRate > 0 ? { health: { successRate24h: row.successRate, latencyMs24h: row.latencyMs, requests24h: row.requests24h } } : {}),
     capabilities: {
       reasoning: row.reasoning === true,
       attachment,

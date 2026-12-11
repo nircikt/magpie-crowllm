@@ -12,15 +12,23 @@ import { readFileSync, writeFileSync } from "node:fs"
 import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
 
+async function timedFetch(url, init = {}) {
+  const ctrl = new AbortController()
+  const timer = setTimeout(() => ctrl.abort(new Error("gen timeout")), 20_000)
+  try { return await fetch(url, { ...init, signal: ctrl.signal }) } finally { clearTimeout(timer) }
+}
+
+
 const root = dirname(dirname(fileURLToPath(import.meta.url)))
 const target = join(root, "src", "models.generated.mjs")
-const UA = "magpie-crowllm-gen/0.2.1"
+const PKG = JSON.parse(readFileSync(join(root, "package.json"), "utf8"))
+const UA = `magpie-crowllm-${PKG.version}`   // UA 与插件版本同源，别写死
 const BASE = "https://crowllm.com"
 
 const factsOnly = process.argv.includes("--facts-only")
 
 async function json(path) {
-  const res = await fetch(BASE + path, { headers: { "user-agent": UA, accept: "application/json" } })
+  const res = await timedFetch(BASE + path, { headers: { "user-agent": UA, accept: "application/json" } })
   if (!res.ok) throw new Error(`${path} ${res.status}`)
   return res.json()
 }
@@ -29,7 +37,7 @@ async function json(path) {
 function oldRows() {
   try {
     const src = readFileSync(target, "utf8")
-    const m = src.match(/export const MODEL_ROWS = (\[[\s\S]*?\])\n/)
+    const m = src.match(/export const MODEL_ROWS = (\[[\s\S]*\])\s*$/)   // 贪婪到文件尾：行形状变化不丢 facts
     return m ? JSON.parse(m[1]) : []
   } catch {
     return []
@@ -39,7 +47,17 @@ function oldRows() {
 const pricing = await json("/api/pricing")
 const rows = Array.isArray(pricing?.data) ? pricing.data : []
 if (!rows.length) throw new Error("pricing empty")
-const pricedIds = [...new Set(rows.map((r) => String(r.model_name)))]
+// 站点官方事实（context/output/reasoning/tool_call/structured_output/模态/knowledge）：
+// 新模型不必等插件发版就有事实；旧表只作兜底缓存
+const official = pricing?.official_pricing && typeof pricing.official_pricing === "object" ? pricing.official_pricing : {}
+let pricedIds = [...new Set(rows.map((r) => String(r.model_name)))]
+if (factsOnly) {
+  try {
+    const src = readFileSync(target, "utf8")
+    const m = src.match(/export const PRICED_IDS = (\[[^\]]*\])/)
+    if (m) pricedIds = JSON.parse(m[1]).filter((id) => rows.some((r) => r.model_name === id))
+  } catch { /* 读不到旧清单就全量 */ }
+}
 const priceById = new Map(rows.map((r) => [String(r.model_name), r]))
 
 const facts = new Map(oldRows().map((r) => [r.id, r]))
@@ -47,6 +65,7 @@ const out = []
 for (const id of pricedIds) {
   const p = priceById.get(id)
   const old = facts.get(id) ?? {}
+  const f = official[id]?.facts ?? {}
   const ratio = Number(p.model_ratio ?? 0) || 0
   const price = Number(p.model_price ?? 0) || 0
   const groups = Array.isArray(p.enable_groups) ? p.enable_groups : []
@@ -57,13 +76,13 @@ for (const id of pricedIds) {
     ratio,
     completionRatio: Number(p.completion_ratio ?? 1) || 1,
     price,
-    context: old.context ?? 0,
-    output: old.output ?? 0,
-    reasoning: old.reasoning ?? false,
-    toolcall: old.toolcall !== false,
-    structured: old.structured ?? false,
-    input: old.input ?? ["text"],
-    knowledge: old.knowledge ?? "",
+    context: Number(f.context ?? old.context ?? 0) || 0,
+    output: Number(f.output ?? old.output ?? 0) || 0,
+    reasoning: typeof f.reasoning === "boolean" ? f.reasoning : old.reasoning ?? false,
+    toolcall: typeof f.tool_call === "boolean" ? f.tool_call : old.toolcall !== false,
+    structured: typeof f.structured_output === "boolean" ? f.structured_output : old.structured ?? false,
+    input: Array.isArray(f.input_modalities) && f.input_modalities.length ? f.input_modalities : old.input ?? ["text"],
+    knowledge: typeof f.knowledge === "string" ? f.knowledge : old.knowledge ?? "",
     groups,
     endpoints: Array.isArray(p.supported_endpoint_types) ? p.supported_endpoint_types : old.endpoints ?? ["openai"],
     successRate: Number(p.success_rate_24h ?? old.successRate ?? 0) || 0,
@@ -86,8 +105,5 @@ export const DROPPED_IDS = ${JSON.stringify(dropped, null, 0)}
 export const PRICED_IDS = ${JSON.stringify(pricedIds, null, 0)}
 export const MODEL_ROWS = ${JSON.stringify(out, null, 2)}
 `
-if (factsOnly) {
-  console.log("facts-only 模式未实现，直接全量重写")
-}
 writeFileSync(target, body, "utf8")
 console.log(`wrote ${out.length} priced models (${out.filter((r) => r.free).length} free), dropped ${dropped.length} unpriced ids`)

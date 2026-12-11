@@ -161,6 +161,9 @@ export function createTools({ consoleClient, catalog, runner, storePath = DEFAUL
           toolcall: m.capabilities?.toolcall ?? true,
           input: m.modalities?.input ?? ["text"],
           protocol: PROTOCOL_OF[m.api?.npm] ?? "openai",
+          ...(m.structuredOutput ? { structuredOutput: true } : {}),
+          ...(m.health ? { health: m.health } : {}),
+          ...(m.costPerCallUsd ? { costPerCallUsd: m.costPerCallUsd } : {}),
         })
         const free = rows.filter((m) => m.free).map(brief)
         const out = { count: free.length, free, source: catalog.meta() }
@@ -293,6 +296,33 @@ export function createTools({ consoleClient, catalog, runner, storePath = DEFAUL
           } catch (error) {
             out.logsError = String(error?.message ?? error)
           }
+        }
+        return out
+      },
+    },
+
+    model_health: {
+      description: "CrowLLM 模型健康度：24h 成功率/平均延迟/请求数（定价表），加分组 TTFT/TPS/成功率时序（/api/perf-metrics，匿名可读）。选免费模型前先看这个。",
+      args: {
+        type: "object",
+        properties: { model: { type: "string", description: "模型 id，如 glm-4.7-flash:free" } },
+        required: ["model"],
+        additionalProperties: false,
+      },
+      async execute(args, ctx = {}) {
+        const model = String(args?.model ?? "").trim()
+        if (!model) return { ok: false, error: "要给 model 参数（模型 id）" }
+        const live = await catalog.read()
+        const entry = catalog.entries(live).find((m) => m.id === model)
+        const out = { ok: true, model, inCatalog: Boolean(entry), pricing24h: entry?.health ?? null }
+        try {
+          const perf = await consoleClient.perfMetrics(model, { signal: ctx.abort })
+          // 时序可能很长：每组只留最近 12 个点
+          if (perf && typeof perf === "object") {
+            out.perf = Object.fromEntries(Object.entries(perf).map(([k, v]) => [k, Array.isArray(v) ? v.slice(-12) : v]))
+          } else out.perf = perf ?? null
+        } catch (error) {
+          out.perfError = String(error?.message ?? error)
         }
         return out
       },

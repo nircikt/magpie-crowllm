@@ -1,5 +1,61 @@
 # CHANGELOG
 
+## 0.3.2 — 2026-12-11
+
+全量自检后的可靠性/效率集中修复。三个独立审计会话实测复现 P0/P1 级问题，逐条修复并补回归测试。
+
+### P0（会永久挂死 / 永久掉线）
+
+- **relay 预先 abort 的 signal 会让请求永挂**：`withBodyTimeout` 在已 abort 的 signal 上挂
+  abort 监听器（永不触发），120s 定时器对已 abort 的 controller 也是空操作 —— 宿主取消 3 次
+  就占满 `maxConcurrency=3`，provider 永久无槽。现改为入口直接检测 `ctrl.signal.aborted` 落定。
+- **跨会话 Cookie 轮换乱序落盘**：两个会话并发刷新时先铸的旧 Cookie 可能后写盘、把活链盖掉，
+  重启后永久 401。credstore 落盘带 `mintedAt` 单调序号，只接受更新的；加 O_EXCL 文件锁 +
+  陈旧 pid/时间戳抢占。
+- **credstore 文件损坏时一次写入抹掉所有账号**：解析失败静默返回 `{}` 后全量重写。现改名
+  `.corrupt-<ts>` 保全原文件，再只写当前条目。容量 8 → 32。
+
+### P1（错分 / 泄漏 / 竞态）
+
+- `new URL(input)` 在 try 外，`Request`/相对路径输入直接抛异常：改为在 try 内归一化，恒返回 Response。
+- SSE 看门狗预先 abort 时仍继续 pull 上游烧 token：入口检测 `signal.aborted` 立即 cancel。
+- body 超时/取消不 `reader.cancel()`：连接不释放；已补。
+- console / session 的 `res.text()` 在定时器外，headers 到 body 挂死即无限等：纳入同一超时。
+- session inflight 绑定首个调用方的 signal：A 取消连坐 B（额度卡片/签到一起报错）。改为不带调用方
+  signal，刷新自身 20s 超时兜底。
+- catalog inflight 期间切分组会把旧分组目录发给并发调用方（free 账号拿到 pro-only 模型，真调用
+  503）：inflight 按分组隔离；分组过滤后为空视同失败（短 TTL + 旧表兜底）。
+- groupCache 按凭据指纹隔离 + inflight 去重（3 并发 `/api/user/self` → 1 次）。
+- `headerSafe` 用带 `g` 的正则 `.test()`，`lastIndex` 抖动导致坏 key 交替漏判 → 503 ByteString
+  错分；改用无 `g` 的单一正则。
+- 错误映射五例实测修正：200 + `AUTH_UNAUTHORIZED`/无效 key → 401；200 + 字符串 error → 归一；
+  400 context-window capacity → 400（不再被当可重试 503）；403 plan gate → `kept:true` 不搁置模型。
+- 落盘失败不再每次重建会话、反复重铸 sk key；401 时清派生 key 内存缓存。
+- cardActions 闸门：宿主没置 `input.magpie.cardActions=true` 时不声明 actions；静态目录回退打
+  `Symbol.for("magpie.fellBack")`。
+- usage：billing 兜底 `hard_limit_usd` 与 `total_usage/100` 同源（`0.120022 == 12.0022/100`），
+  按 hard-used 算 used 会误报 100% 把 sk-only 账号排后；改为 `aside:true` 只展示不参与排序。
+  控制台钱包仅在「钱包 0 + 赠金 0 + 无有效订阅」时给 used:100。sk-only 路径加 60s/5s 缓存。
+- checkin：40s 内部 deadline + partial 结果（宿主工具 55s 硬限下不再整批超时）；daily/collect/
+  repost/spin 单步失败记录后继续（401 除外）；复用已取的 crew/status（省一次/账号/天）；
+  `creditUsd` 按 `QUOTA_PER_UNIT` 换算。
+
+### 功能 / 效率
+
+- 模型表从 `/api/pricing` 重新生成：97 可售行（20 免费），并消费 `official_pricing[id].facts`
+  —— 有 context 事实的模型从 33 → 67。`gen-models.mjs` 补 `--facts-only`、20s 超时、UA 跟随版本、
+  facts 正则不再因行形状变化丢失。
+- `wantsStream` 用正则快路径（1MB body JSON.parse 0.94ms → 0.001ms，实测 4258×）。
+- 模型条目暴露 `rate`（倍率）、`costPerCallUsd`（按次计费）、`structuredOutput`、`health`
+  （24h 成功率/延迟/请求数）；新增第 7 个工具 `model_health`，合并定价健康度与 `/api/perf-metrics` 时序。
+- 测试套件 TTFB 用例注入 30ms 时钟：30.5s → 2.1s（15×）；回归测试 56 → 71 条全绿。
+- SSE 握手同样修预先 abort 永挂；错误信封兜底绝不带 2xx 出门；checkin partial 闭包 TDZ 修复。
+
+### 契约/文档
+
+- package.json `files` 含 `docs/`；README/protocol-coverage 与工具数同步。
+- KNOWN_ISSUES 追加新发现的 bug/陷阱条目。
+
 ## 0.3.1 — 2026-12-11
 
 - **修 relay 抛异常漏洞（真 bug）**：非流式 body 阶段的失败（宿主取消 / 上游断流 / body 超时）

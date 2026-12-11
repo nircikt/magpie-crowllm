@@ -13,7 +13,7 @@ import { apiKeyOf, consoleOf, hasUnsafeChars, isConsoleToken, keyOf, looksLikeKe
 import { createCatalog } from "./src/catalog.mjs"
 import { createConsole } from "./src/console.mjs"
 import { createConsoleSession, isRefreshCookieValue, looksLikeJwt } from "./src/session.mjs"
-import { latestDerivedKey, latestRefresh, saveDerivedKey } from "./src/credstore.mjs"
+import { fingerprint, latestDerivedKey, saveDerivedKey } from "./src/credstore.mjs"
 import { createCrewRunner, createCheckinHook, summarize } from "./src/checkin.mjs"
 import { errorResponse } from "./src/errors.mjs"
 import { createRelay } from "./src/relay.mjs"
@@ -37,61 +37,61 @@ export const CrowLLMPlugin = async (input = {}, options = {}) => {
   // 控制台会话：账号里存的可能是 sk- key、15 分钟的 access_token（JWT）、
   // 或长期刷新 Cookie。后两者统一交给 session 换成还活着的 access_token 再打 /api/*。
   let sessionRef = null
-  let sessionCred = ""
+  let sessionFor = ""
   async function consoleTokenProvider({ credential, force = false } = {}) {
     const cred = String(credential ?? "").trim()
     if (!cred) throw new Error("这个账号没有控制台凭据（只有 sk- key）")
-    // 站点每次刷新都轮换 Cookie 且旧值很快失效：session 自己会优先用本机记下的最新那枚
-    const stored = isRefreshCookieValue(cred) ? latestRefresh(cred, credPath) : ""
-    const effective = stored || cred
-    if (!sessionRef || sessionCred !== effective) {
-      sessionRef = createConsoleSession({
-        credential: cred,
-        fetchImpl,
-        base: BASE,
-        log: logger,
-        credPath,
-      })
-      sessionCred = sessionRef.refreshValue || effective
-      logger(`console session mode: ${sessionRef.mode}${stored ? " (rotated from store)" : ""}`, "debug")
+    // 只在凭据变化时重建会话：轮换在 session 内存 + credstore 里跟踪。
+    // 此前按「盘上最新值」判相等，落盘一失败就每次重建、反复重铸（实测 3 次调用 3 次刷新）。
+    if (!sessionRef || sessionFor !== cred) {
+      sessionRef = createConsoleSession({ credential: cred, fetchImpl, base: BASE, log: logger, credPath })
+      sessionFor = cred
+      logger(`console session mode: ${sessionRef.mode}`, "debug")
     }
-    const token = await sessionRef.accessToken({ force })
-    // 内存里的那枚可能已经轮换过：下次换会话时用它
-    if (isRefreshCookieValue(cred) && sessionRef.refreshValue && sessionRef.refreshValue !== effective) {
-      sessionCred = sessionRef.refreshValue
-    }
-    return token
+    return sessionRef.accessToken({ force })
   }
 
   const consoleClient = createConsole({ fetchImpl, base: BASE, tokenProvider: consoleTokenProvider })
   // 账号分组（free / pro / …）：定价表的 enable_groups 才是「这个账号真能调」的判据。
   // 实测 free 账号对 pro-only 模型一律 503 No provider is serving … for your plan。
-  let groupCache = { at: 0, value: "" }
+  // 分组缓存按凭据指纹隔离（切号不串分组）+ inflight 去重（并发 read 只打一次 /api/user/self）
+  const groupCache = new Map()   // fp -> { at, value }
+  const groupInflight = new Map()
   async function accountGroup() {
-    const now = Date.now()
-    if (groupCache.value && now - groupCache.at < 600_000) return groupCache.value
     const auth = await authOrNull()
     const token = auth ? consoleOf(auth) : ""
-    if (!token) return groupCache.value
-    try {
-      const self = await consoleClient.self({ token })
-      const group = typeof self?.group === "string" ? self.group : ""
-      if (group) groupCache = { at: now, value: group }
-      return group
-    } catch {
-      return groupCache.value
-    }
+    if (!token) return ""
+    const fp = fingerprint(token)
+    const now = Date.now()
+    const hit = groupCache.get(fp)
+    if (hit?.value && now - hit.at < 600_000) return hit.value
+    if (groupInflight.has(fp)) return groupInflight.get(fp)
+    const p = (async () => {
+      try {
+        const self = await consoleClient.self({ token })
+        const group = typeof self?.group === "string" ? self.group : ""
+        if (group) groupCache.set(fp, { at: Date.now(), value: group })
+        return group || hit?.value || ""
+      } catch {
+        return hit?.value || ""
+      } finally {
+        groupInflight.delete(fp)
+      }
+    })()
+    groupInflight.set(fp, p)
+    return p
   }
 
   const catalog = createCatalog({ fetchImpl, base: BASE, log: (m) => logger(m, "debug"), userAgent: USER_AGENT, groupProvider: () => accountGroup() })
   const runner = createCrewRunner({ consoleClient, log: logger })
-  const usageReader = createUsageReader({ fetchImpl, consoleClient, log: logger })
+  const usageReader = createUsageReader({ fetchImpl, consoleClient, log: logger, actionsEnabled: input?.magpie?.cardActions === true })
   const tools = createTools({ consoleClient, catalog, runner, log: logger, storePath: options?.storePath })
   const relay = createRelay({
     fetchImpl,
     getAuth: async () => authOrNull(),
     tokenOf: keyOf,
     getHeaders: () => ({ "user-agent": USER_AGENT }),
+    ...(options?.ttfbMs ? { ttfbMs: options.ttfbMs } : {}),
   })
 
   // quota_per_unit 现在硬编码在 provider.mjs（站点 /api/status 是权威源且匿名可读）。
@@ -100,15 +100,17 @@ export const CrowLLMPlugin = async (input = {}, options = {}) => {
   async function verifyQuotaUnit() {
     if (unitChecked) return
     unitChecked = true
+    const ctrl = new AbortController()
+    const timer = setTimeout(() => ctrl.abort(new Error("status timeout")), 10_000)
     try {
-      const res = await fetchImpl(`${BASE}/api/status`, { headers: { "user-agent": USER_AGENT, accept: "application/json" } })
+      const res = await fetchImpl(`${BASE}/api/status`, { headers: { "user-agent": USER_AGENT, accept: "application/json" }, signal: ctrl.signal })
       if (!res.ok) return
       const body = await res.json().catch(() => null)
       const unit = Number(body?.data?.quota_per_unit ?? NaN)
       if (Number.isFinite(unit) && unit > 0 && unit !== QUOTA_PER_UNIT) {
         logger(`⚠ site quota_per_unit is ${unit}, plugin uses ${QUOTA_PER_UNIT}: 美元换算会偏 ${(QUOTA_PER_UNIT / unit).toFixed(3)}×，请更新 provider.mjs`, "warn")
       }
-    } catch { /* 站点不可达时无所谓 */ }
+    } catch { /* 站点不可达时无所谓 */ } finally { clearTimeout(timer) }
   }
 
   // 「控制台令牌」登录方式把令牌存成账号 key，真正的 sk- key 第一次用到时才换（同进程内缓存）
@@ -128,6 +130,7 @@ export const CrowLLMPlugin = async (input = {}, options = {}) => {
       logger(`swapped a console token for ${made.created ? "a new" : "an existing"} sk- key`, "debug")
       return made.key
     } catch (error) {
+      if (error?.status === 401) derivedKeys.delete(token)
       if (saved) {
         derivedKeys.set(token, saved)
         logger(`console unavailable (${error?.status ?? "?"}): falling back to the saved sk- key`, "debug")
@@ -150,12 +153,12 @@ export const CrowLLMPlugin = async (input = {}, options = {}) => {
   return {
     config: async (cfg) => {
       cfg.provider ??= {}
-      cfg.provider[PROVIDER] ??= {
-        name: PROVIDER_NAME,
-        npm: SDK,
-        api: API_BASE,
-        models: modelsForConfig(),
-        searches: false,
+      const cur = cfg.provider[PROVIDER]
+      if (!cur) {
+        cfg.provider[PROVIDER] = { name: PROVIDER_NAME, npm: SDK, api: API_BASE, models: modelsForConfig(), searches: false }
+      } else if (cur.npm === SDK && cur.api === API_BASE) {
+        // 插件自有形状：升级后刷新静态表；用户自定义过 npm/api 的条目不碰
+        cur.models = modelsForConfig()
       }
     },
 
@@ -265,7 +268,7 @@ export const CrowLLMPlugin = async (input = {}, options = {}) => {
               const r = await consoleClient.crewSpin("small", { token, signal })
               const spin = r?.spin
               if (!spin?.id) return { message: "转盘没有返回中奖记录，稍后再试" }
-              const won = spin.kind === "pass" ? `${spin.tier} 通行证` : `$${(Number(spin.quota ?? 0) / 500_000).toFixed(2)}`
+              const won = spin.kind === "pass" ? `${spin.tier} 通行证` : `$${(Number(spin.quota ?? 0) / QUOTA_PER_UNIT).toFixed(2)}`
               return { message: `转到了 ${won}` }
             }
             const result = await runner.run({ token, signal })
@@ -284,8 +287,10 @@ export const CrowLLMPlugin = async (input = {}, options = {}) => {
       async models(_provider, { auth } = {}) {
         const live = await catalog.read()
         if (live && Object.keys(live).length > 0) return live
-        // 目录拉不到时用生成表（含真实 context/模态，不是占位）
-        return modelsForProvider()
+        // 目录拉不到时用生成表（含真实 context/模态，不是占位）；标记 fellBack 让宿主短缓存
+        const fallback = modelsForProvider()
+        Object.defineProperty(fallback, Symbol.for("magpie.fellBack"), { value: true })
+        return fallback
       },
     },
 

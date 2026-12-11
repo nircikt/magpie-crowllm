@@ -8,7 +8,7 @@
 // 这里存的就是「最新一枚」，按账号凭据的指纹分组（同一个账号换了新 Cookie 也不会互相覆盖）。
 //
 // 文件权限 0600，内容只有 Cookie 值和时间戳。
-import { chmodSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs"
+import { chmodSync, mkdirSync, readFileSync, renameSync, writeFileSync, unlinkSync, statSync } from "node:fs"
 import { createHash } from "node:crypto"
 import { homedir } from "node:os"
 import { dirname, join } from "node:path"
@@ -19,7 +19,7 @@ export const DEFAULT_CRED_PATH = join(
   "crowllm-session.json",
 )
 
-const MAX_ENTRIES = 8
+const MAX_ENTRIES = 32   // 8 会挤掉活跃账号的轮换链（实测��� 10 剩 8，重启即 401）
 const MAX_AGE_MS = 45 * 24 * 3600_000
 
 export function fingerprint(credential) {
@@ -33,6 +33,41 @@ export function readCredentials(path = DEFAULT_CRED_PATH) {
   } catch {
     return {}
   }
+}
+
+// 文件存在但解析失败 ≠ 空库：直接当 {} 全量重写会抹掉其他账号的活链（P0 实测）。
+function readForWrite(path) {
+  let raw
+  try { raw = readFileSync(path, "utf8") } catch { return {} }   // 不存在 → 新库
+  try {
+    const parsed = JSON.parse(raw)
+    return parsed && typeof parsed === "object" ? parsed : {}
+  } catch {
+    // 损坏：改名保全（账本可据此恢复），新库只写当前条目
+    try { renameSync(path, `${path}.corrupt-${Date.now()}`) } catch { /* 保全失败也不挡写入 */ }
+    return {}
+  }
+}
+
+// 跨进程互斥：O_EXCL 锁文件 + pid/时间戳，>10s 或 pid 已死视为陈旧可抢。
+function withLock(path, fn) {
+  const lock = `${path}.lock`
+  const tryAcquire = () => {
+    try { writeFileSync(lock, `${process.pid} ${Date.now()}`, { flag: "wx" }); return true }
+    catch { return false }
+  }
+  if (!tryAcquire()) {
+    let stale = false
+    try {
+      const [pid, ts] = readFileSync(lock, "utf8").trim().split(/\s+/).map(Number)
+      const age = Date.now() - (ts || 0)
+      let alive = false
+      try { process.kill(pid, 0); alive = true } catch { alive = false }
+      stale = age > 10_000 || !alive
+    } catch { stale = true }
+    if (stale) { try { unlinkSync(lock) } catch {} ; tryAcquire() }
+  }
+  try { return fn() } finally { try { unlinkSync(lock) } catch {} }
 }
 
 // latest(path, credential) → 这枚凭据对应的最新刷新 Cookie（没有就返回 ""）
@@ -53,17 +88,33 @@ export function saveDerivedKey(credential, key, path = DEFAULT_CRED_PATH) {
   return writeEntry(credential, { derivedKey: value }, path)
 }
 
-export function saveRefresh(credential, refresh, path = DEFAULT_CRED_PATH) {
+// mintedAt：这枚 Cookie 的铸造时刻。并发/跨进程刷新时，先铸的旧值可能后落盘，
+// 把活链盖掉（P0 实测）——只接受铸造时刻更新的 refresh。
+export function saveRefresh(credential, refresh, path = DEFAULT_CRED_PATH, mintedAt = Date.now()) {
   const value = String(refresh ?? "").trim()
   if (!value) return
-  return writeEntry(credential, { refresh: value }, path)
+  return writeEntry(credential, { refresh: value, mintedAt }, path, (old) => {
+    if (old?.refresh && Number(old?.mintedAt ?? 0) > mintedAt) return { ...old, updatedAt: new Date().toISOString() }
+    return null
+  })
 }
 
-function writeEntry(credential, patch, path = DEFAULT_CRED_PATH) {
-  const store = readCredentials(path)
+function writeEntry(credential, patch, path = DEFAULT_CRED_PATH, guard = null) {
+  return withLock(path, () => writeEntryLocked(credential, patch, path, guard))
+}
+
+function writeEntryLocked(credential, patch, path, guard) {
+  const store = readForWrite(path)
   const now = Date.now()
   const id = fingerprint(credential)
-  store[id] = { ...(store[id] ?? {}), ...patch, updatedAt: new Date(now).toISOString() }
+  const old = store[id]
+  if (guard) {
+    const replacement = guard(old)
+    if (replacement) { store[id] = replacement }
+    else store[id] = { ...(old ?? {}), ...patch, updatedAt: new Date(now).toISOString() }
+  } else {
+    store[id] = { ...(old ?? {}), ...patch, updatedAt: new Date(now).toISOString() }
+  }
   // 只留最近的几条，顺手丢过期条目
   const fresh = Object.entries(store)
     .filter(([, v]) => now - Date.parse(v?.updatedAt ?? 0) < MAX_AGE_MS)

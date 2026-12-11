@@ -37,3 +37,13 @@
 | `/v1/files`、`/v1/fine-tunes`、`/v1/edits`、`/v1/completions`、`/v1/moderations` | 站点遗留兼容壳，无模型声明、无 UI 入口 |
 | `/api/ratio`、`/api/events`、`/api/verify`、`/api/uptime/status`、`/api/model/report-status` | 已下线 / 返回空 / 功能关闭 |
 | `/api/authz/catalog`、`/api/mj/*`、`/api/task/*` | 管理端 RBAC 与网页工单语义，超出最小面 |
+
+
+## 0.3.2 补充
+
+- Relay：`new URL(input)` 归一化（Request/相对路径）、预先 abort 立即落定、SSE 预先 abort 立即 cancel、
+  body 超时/取消 cancel 上游 reader、console/session body 同一超时、`wantsStream` 正则快路径。
+- 错误映射：200 信封/字符串 error/plan gate/capacity 上下文五例修正；`headerSafe` 正则 lastIndex 修复。
+- 多账号：credstore 文件锁 + mintedAt 单调轮换 + 损坏保全 + 32 条上限；groupCache 按凭据隔离 + inflight 去重。
+- 目录：按分组隔离缓存、过滤为空视同失败、消费 `official_pricing.facts`（context 33→67）。
+- 工具：新增 `model_health`（第 7 个），模型条目暴露 rate/costPerCallUsd/structuredOutput/health。

@@ -23,25 +23,27 @@ const ACTIONS = [
   { id: "open_crew", label: "打开 Crew 页面", labels: { zh: "打开 Crew 页面" } },
 ]
 
-export function createUsageReader({ fetchImpl = globalThis.fetch, consoleClient, log = () => {} } = {}) {
+export function createUsageReader({ fetchImpl = globalThis.fetch, consoleClient, log = () => {}, actionsEnabled = true } = {}) {
+  // 订阅极少变：单独 10 分钟缓存，把控制台路径的 2 次/60s 降到 1 次/60s
+  let subsCache = { at: 0, by: "", value: null }
+  // sk-only 账单路径也缓存（此前每次卡片刷新打 2 个端点）
+  let billingCache = { at: 0, by: "", value: null, failedAt: 0 }
   async function viaConsole(auth, options) {
     const token = consoleOf(auth)
     const signal = options?.signal
+    const who = whoOf(auth)
+    const now = Date.now()
+    const subsP = subsCache.value && subsCache.by === who && now - subsCache.at < 600_000
+      ? Promise.resolve(subsCache.value)
+      : consoleClient.subscriptionSelf({ token, signal }).then((v) => { subsCache = { at: Date.now(), by: who, value: v }; return v }).catch(() => subsCache.value)
     const [self, subs] = await Promise.all([
       consoleClient.self({ token, signal }).catch((e) => ({ __error: e })),
-      consoleClient.subscriptionSelf({ token, signal }).catch(() => null),
+      subsP,
     ])
     if (self?.__error) throw self.__error
 
     const windows = []
     const wallet = usd(self?.quota)
-    windows.push({
-      name: "钱包",
-      balance: Math.round(wallet * 1000) / 1000,
-      unit: "USD",
-      display: money(wallet),
-      balanceText: `${money(wallet)} 余额`,
-    })
     const gift = usd(self?.earned_quota)
     if (gift > 0) {
       windows.push({
@@ -58,6 +60,17 @@ export function createUsageReader({ fetchImpl = globalThis.fetch, consoleClient,
       .map((x) => x?.subscription)
       .filter((s) => s && s.status === "active" && (Number(s.end_time ?? 0) * 1000 > Date.now()))
       .sort((a, b) => Number(b.amount_total ?? 0) - Number(a.amount_total ?? 0))[0]
+    // 厂商明确报「钱包 0 + 赠金 0 + 无有效订阅」= 耗尽：给 used:100 让路由排后。
+    // 其余情况一律省略 used（未知 ≠ 0，绝不填 0）。
+    const broke = wallet === 0 && gift === 0 && !active
+    windows.push({
+      name: "钱包",
+      ...(broke ? { used: 100 } : {}),
+      balance: Math.round(wallet * 1000) / 1000,
+      unit: "USD",
+      display: money(wallet),
+      balanceText: `${money(wallet)} 余额`,
+    })
     if (active) {
       const limit = usd(active.amount_total)
       const usedAmount = usd(active.amount_used)
@@ -91,27 +104,16 @@ export function createUsageReader({ fetchImpl = globalThis.fetch, consoleClient,
       const sub = await res.json().catch(() => null)
       const hard = Number(sub?.hard_limit_usd ?? sub?.system_hard_limit_usd ?? NaN)
       if (!Number.isFinite(hard)) return null
-      let usedUsd = NaN
-      try {
-        const r2 = await fetchImpl(`${API_BASE}/dashboard/billing/usage`, {
-          headers: { authorization: `Bearer ${key}`, "user-agent": USER_AGENT, accept: "application/json" },
-          signal: ctrl.signal,
-        })
-        if (r2.ok) {
-          const usageBody = await r2.json().catch(() => null)
-          const cents = Number(usageBody?.total_usage ?? NaN)
-          if (Number.isFinite(cents)) usedUsd = cents / 100
-        }
-      } catch { /* 用量读不到就只报总额度 */ }
-      const remaining = Number.isFinite(usedUsd) ? Math.max(0, hard - usedUsd) : undefined
       return {
         plan: "",
         user: whoOf(auth),
         windows: [{
-          name: "总额度",
-          ...(Number.isFinite(remaining) && hard > 0 ? { used: Math.min(100, Math.round((1 - remaining / hard) * 1000) / 10) } : {}),
-          ...(Number.isFinite(remaining) ? { balance: Math.round(remaining * 100) / 100, unit: "USD", display: money(remaining) } : { display: money(hard) }),
-          ...(Number.isFinite(hard) ? { limit: Math.round(hard * 100) / 100 } : {}),
+          name: "sk-key 账单",
+          balance: Math.round(hard * 100) / 100,
+          unit: "USD",
+          display: `≈${money(hard)}`,
+          balanceText: `≈${money(hard)}（new-api 账单端点口径含糊，精确额度用控制台登录）`,
+          aside: true,   // 不参与路由排序：语义未证实的数绝不驱动 used
         }],
         actions: ACTIONS,
       }
@@ -127,8 +129,7 @@ export function createUsageReader({ fetchImpl = globalThis.fetch, consoleClient,
   let cachedValue = null
   let failedAt = 0
 
-  return {
-    async read(getAuth, _provider, options = {}) {
+  async function readInner(getAuth, _provider, options = {}) {
       const auth = await getAuth()
       if (consoleOf(auth)) {
         const who = whoOf(auth)
@@ -179,8 +180,16 @@ export function createUsageReader({ fetchImpl = globalThis.fetch, consoleClient,
           actions: ACTIONS,
         }
       }
+      const who = whoOf(auth)
+      const now = Date.now()
+      if (billingCache.value && billingCache.by === who && now - billingCache.at < OK_TTL) return billingCache.value
+      if (billingCache.value && billingCache.by === who && billingCache.failedAt && now - billingCache.failedAt < FAIL_TTL) return billingCache.value
       const billing = await viaBillingApi(auth)
-      if (billing) return billing
+      if (billing) {
+        billingCache = { at: now, by: who, value: billing, failedAt: 0 }
+        return billing
+      }
+      billingCache.failedAt = now
       return {
         plan: "",
         user: whoOf(auth),
@@ -188,6 +197,14 @@ export function createUsageReader({ fetchImpl = globalThis.fetch, consoleClient,
         error: "这个账号只登录了 sk- key（聊天可用）：Crew 领奖与控制台额度需要控制台令牌。一键拿法见插件 docs/console-token.md（书签点一下就出令牌），或在 DevTools 里抄 /api/user/* 请求的 Bearer",
         actions: ACTIONS,
       }
+  }
+
+  return {
+    async read(getAuth, provider, options = {}) {
+      const out = await readInner(getAuth, provider, options)
+      // 契约：magpie.cardActions===true 才声明按钮（老宿主不认就是死按钮）
+      if (!actionsEnabled && out && typeof out === "object") delete out.actions
+      return out
     },
   }
 }

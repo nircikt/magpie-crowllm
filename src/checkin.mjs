@@ -10,12 +10,11 @@
 //
 // 所有动作都要控制台会话（access_token）；只有 sk- key 的账号如实返回 ineligible。
 import { consoleOf, keyOf, whoOf } from "./auth.mjs"
+import { QUOTA_PER_UNIT } from "./provider.mjs"
 
 const MAX_SPINS = 10
 const MAX_COLLECTS = 3
-const DEFAULT_CREDIT = 500_000   // 一次小转盘最低奖（$1）
-
-const quotaToUsd = (q) => (Number(q) || 0) / 500_000
+const quotaToUsd = (q) => (Number(q) || 0) / QUOTA_PER_UNIT
 const usdText = (q) => {
   const v = quotaToUsd(q)
   return `$${v >= 1 ? v.toFixed(2) : v.toFixed(4)}`.replace(/0+$/, "").replace(/\.$/, "")
@@ -35,10 +34,21 @@ export function summarize(result, who = "CrowLLM") {
 
 export function createCrewRunner({ consoleClient, log = () => {} } = {}) {
   // 跑一遍今日动作；返回结构化结果（checkin hook 与 tools 共用）
-  async function run({ token, signal, maxSpins = MAX_SPINS } = {}) {
+  // deadlineMs：宿主工具 55s 硬限；每跳 console 20s，10 转最坏 200s+。
+  // 内部 40s 截止：到点返回 timed_out + 已完成部分，调用方再��一次继续（两段式）。
+  async function run({ token, signal, maxSpins = MAX_SPINS, status: preStatus = null, deadlineMs = 40_000 } = {}) {
+    const stopAt = Date.now() + deadlineMs
     const detail = []
     let credit = 0
     let claimed = 0
+    let spins = 0
+    const timeUp = () => Date.now() > stopAt
+    const partial = () => ({
+      active: true, outcome: "partial", timed_out: true, claimed, credit, creditUsd: quotaToUsd(credit), spins,
+      left: Math.max(0, Number(bank?.small?.earned ?? 0) - Number(bank?.small?.spent ?? 0)),
+      pendingVisits: [], detail,
+      message: "时间到：已完成部分动作（结果已入账），再调一次 crew_daily 继续剩下的",
+    })
     const step = async (name, fn) => {
       try {
         const out = await fn()
@@ -49,8 +59,13 @@ export function createCrewRunner({ consoleClient, log = () => {} } = {}) {
         throw error
       }
     }
+    // 非致命步：失败记录后继续下一步（转帖挂了不能把已领的转数漏转）；401 是个例外
+    const soft = async (name, fn) => {
+      try { return await step(name, fn) }
+      catch (error) { if (error?.status === 401) throw error; return null }
+    }
 
-    const status = await consoleClient.crewStatus({ token, signal })
+    const status = preStatus ?? await consoleClient.crewStatus({ token, signal })
     if (status?.active !== true) {
       return {
         active: false,
@@ -61,8 +76,12 @@ export function createCrewRunner({ consoleClient, log = () => {} } = {}) {
       }
     }
 
-    const wheel0 = await consoleClient.crewWheel({ token, signal })
-    let bank = wheel0?.bank ?? {}
+    // 先声明再判超时：partial() 闭包引用 bank/wheel0，TDZ 内调用会 ReferenceError
+    let wheel0 = null
+    let bank = {}
+    if (timeUp()) return partial()
+    wheel0 = await consoleClient.crewWheel({ token, signal })
+    bank = wheel0?.bank ?? {}
     const tasks = new Set((bank?.tasks ?? wheel0?.wheel?.bank?.tasks ?? []).map((t) => t?.key ?? t))
     detail.push({
       step: "wheel",
@@ -74,38 +93,52 @@ export function createCrewRunner({ consoleClient, log = () => {} } = {}) {
 
     // 1) 每日免费
     if (bank?.daily?.available === true) {
-      const r = await step("daily", () => consoleClient.crewDaily({ token, signal }))
+      if (timeUp()) return partial()
+      const r = await soft("daily", () => consoleClient.crewDaily({ token, signal }))
       if (r?.granted === true) claimed++
       if (r?.bank) bank = r.bank
     } else {
       detail.push({ step: "daily", ok: true, skipped: "今天已领过" })
     }
 
-    // 2) 里程碑换转数
+    // 2) 里���碑换转数。站点 collect 只回 granted:int（bundle 实证，无 bank）：
+    // 前端靠 onBankChanged 重拉 wheel；这里必须本地把 earned 加上，否则第 4 步用旧 bank
+    // 算 left=0，刚领到的转数全被漏转（0.3.2 之前的真 bug）。collected 也要本地累计。
+    let collected = Number(wheel0?.collected ?? 0)
     for (let i = 0; i < MAX_COLLECTS; i++) {
       const clicks = Number(wheel0?.clicks ?? bank?.clicks ?? 0)
-      const collected = Number(wheel0?.collected ?? 0)
       const thresholds = Array.isArray(wheel0?.thresholds) ? wheel0.thresholds : []
       const due = thresholds.filter((t) => Number(t) <= clicks).length - collected
       if (!(due > 0)) break
-      const r = await step("collect", () => consoleClient.crewCollect({ token, signal }))
+      if (timeUp()) return partial()
+      const r = await soft("collect", () => consoleClient.crewCollect({ token, signal }))
+      if (!r) break
       const got = Number(r?.granted ?? 0)
       if (!(got > 0)) break
       claimed += got
+      collected += got
+      if (r?.bank) bank = r.bank
+      else bank = { ...bank, small: { ...(bank?.small ?? {}), earned: Number(bank?.small?.earned ?? 0) + got } }
     }
 
-    // 3) 转帖任务
+    // 3) 转帖任务（granted:true → 小盘 +1，同样只回 granted，本地补 earned）
     if (status?.repost_url && !tasks.has("repost")) {
-      const r = await step("repost", () => consoleClient.crewRepost({ token, signal }))
-      if (r?.granted === true) claimed++
+      if (timeUp()) return partial()
+      const r = await soft("repost", () => consoleClient.crewRepost({ token, signal }))
+      if (r?.granted === true) {
+        claimed++
+        if (r?.bank) bank = r.bank
+        else bank = { ...bank, small: { ...(bank?.small ?? {}), earned: Number(bank?.small?.earned ?? 0) + 1 } }
+      }
     }
 
     // 4) 把已入账的次数转掉
-    let spins = 0
     for (let i = 0; i < maxSpins; i++) {
       const left = Number(bank?.small?.earned ?? 0) - Number(bank?.small?.spent ?? 0)
       if (!(left > 0)) break
-      const r = await step("spin", () => consoleClient.crewSpin("small", { token, signal }))
+      if (timeUp()) return partial()
+      const r = await soft("spin", () => consoleClient.crewSpin("small", { token, signal }))
+      if (!r) break
       const spin = r?.spin
       if (!spin?.id) break
       spins++
@@ -126,6 +159,7 @@ export function createCrewRunner({ consoleClient, log = () => {} } = {}) {
       outcome: claimed > 0 || credit > 0 ? "claimed" : "done",
       claimed,
       credit,
+      creditUsd: quotaToUsd(credit),
       spins,
       left: finalLeft,
       pendingVisits,
@@ -143,7 +177,7 @@ export function createCheckinHook({ consoleClient, runner, log = () => {} } = {}
     try {
       auth = await getAuth()
     } catch (error) {
-      return { outcome: "failed", message: `读取 CrowLLM 登录态失败：${error?.message ?? error}`, signIn: "expired" }
+      return { outcome: "failed", message: `读取 CrowLLM 登录态失败：${error?.message ?? error}`, signIn: "kept" }
     }
     const who = whoOf(auth)
     if (!keyOf(auth) && !consoleOf(auth)) {
@@ -170,7 +204,7 @@ export function createCheckinHook({ consoleClient, runner, log = () => {} } = {}
     }
     let result
     try {
-      result = await runner.run({ token })
+      result = await runner.run({ token, status, deadlineMs: 40_000 })
     } catch (error) {
       if (error?.status === 401) {
         return {
@@ -184,9 +218,10 @@ export function createCheckinHook({ consoleClient, runner, log = () => {} } = {}
     }
     return {
       outcome: result.outcome,
-      credit: result.credit,
+      credit: result.creditUsd ?? quotaToUsd(result.credit),
+      ...(result.timed_out ? { timedOut: true } : {}),
       ...(result.resetsAt > 0 ? { until: result.resetsAt * 1000 } : {}),
-      message: summarize(result, who),
+      message: result.timed_out ? result.message : summarize(result, who),
     }
   }
 }

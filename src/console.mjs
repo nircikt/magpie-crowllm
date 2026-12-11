@@ -11,16 +11,17 @@ import { ConsoleError } from "./errors.mjs"
 const TIMEOUT_MS = 20_000
 import { USER_AGENT } from "./provider.mjs"
 
-export function createConsole({ fetchImpl = globalThis.fetch, base = "https://crowllm.com", tokenProvider = null } = {}) {
-  async function attempt(method, path, { token, body, signal, timeoutMs = TIMEOUT_MS } = {}) {
+export function createConsole({ fetchImpl = globalThis.fetch, base = "https://crowllm.com", tokenProvider = null, timeoutMs = TIMEOUT_MS } = {}) {
+  async function attempt(method, path, { token, body, signal, timeoutMs: perCall = timeoutMs } = {}) {
     const headers = { "content-type": "application/json", "user-agent": USER_AGENT, "cache-control": "no-store" }
     if (token) headers.authorization = `Bearer ${token}`
     const ctrl = new AbortController()
     const onAbort = () => ctrl.abort(signal?.reason)
     if (signal?.aborted) ctrl.abort(signal.reason)
     else if (signal) signal.addEventListener("abort", onAbort, { once: true })
-    const timer = setTimeout(() => ctrl.abort(new Error("console timeout")), timeoutMs)
+    const timer = setTimeout(() => ctrl.abort(new Error("console timeout")), perCall)
     let res
+    let text = ""
     try {
       res = await fetchImpl(base + path, {
         method,
@@ -28,13 +29,14 @@ export function createConsole({ fetchImpl = globalThis.fetch, base = "https://cr
         body: body === undefined ? undefined : JSON.stringify(body),
         signal: ctrl.signal,
       })
+      // body 读取也在同一超时内：headers 到了 body 挂死不能无限等（P1 实测复现）
+      text = await res.text()   // 不吞错：abort/断流要传播到 catch 归一成 ConsoleError
     } catch (error) {
       throw new ConsoleError(0, `CrowLLM 控制台不可达：${error?.message ?? error}`)
     } finally {
       clearTimeout(timer)
       if (signal) signal.removeEventListener("abort", onAbort)
     }
-    const text = await res.text().catch(() => "")
     let payload = null
     try { payload = text ? JSON.parse(text) : null } catch { payload = null }
     if (!res.ok) {
@@ -55,7 +57,8 @@ export function createConsole({ fetchImpl = globalThis.fetch, base = "https://cr
   }
 
   // call：调用方给了 token（= 声明要用控制台会话）时，先换成还活着的 access_token；
-  // 401 说明令牌刚过期，强制刷新一次再重试。
+  // 401 说明令牌刚过期，强制刷新一次再重试。401 = 请求在鉴权层被拒、服务端零副作用，
+  // 所以写端点重试也安全（与「chat POST 绝不重试」不矛盾：那是怕 200/超时的计费歧义）。
   async function call(method, path, opts = {}) {
     if (!tokenProvider || !opts.token) return attempt(method, path, opts)
     const token = await tokenProvider({ credential: opts.token })
