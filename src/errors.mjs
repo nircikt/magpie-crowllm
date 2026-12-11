@@ -85,7 +85,7 @@ export function asApiError(status, payload) {
     // 站点限流（并行突发/每分钟窗口耗尽）会回 429+retry-after 却伪装成 "This API key is not valid"
     // （实测有效 key 并行×8 全中）。HTTP 429 时保留账号（kept），别把有效账号标成退出登录；
     // 真无效 key 更稳定回 401/无 retry-after 的 429，仍按认证失败处理。maxConcurrency:3 已缓解触发。
-    const rateMask = status === 429
+    const rateMask = st === 429
     return new ApiError(401, CODES.sessionExpired, msg || "API key 无效或已停用", rateMask ? { kept: true } : {})
   }
   // 容量/计划文案必须先于 model_not_found 码：站点 plan-gate 信封带 code:"model_not_found"

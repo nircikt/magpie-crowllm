@@ -149,8 +149,9 @@ export function createConsoleSession({
       log("refreshed the console session cookie (rotated)", "debug")
     } else {
       // 刚证明可用的 cookie 要 stamp 当前时刻：归 0 会让盘上旧死值（stamp>0）下次重读时
-      // 重新排到活值前面（0.3.4 mintedAt 守卫的回归）
-      if (cookieValue !== refresh) refreshMintedAt = mintedAt
+      // 重新排到活值前面（0.3.4 mintedAt 守卫的回归）。无条件推进：cookieValue===refresh
+      // 时也须更新，否则另一进程慢写的死值（stamp 更大）会覆盖本会话活链。
+      refreshMintedAt = mintedAt
       refresh = cookieValue
     }
     access = token

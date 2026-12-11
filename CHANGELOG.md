@@ -1,5 +1,41 @@
 # CHANGELOG
 
+## 0.3.6 — 2026-12-11
+
+第五轮全量审计（audit5-deep + audit5-regress 双会话交叉验证）。133 项回归测试全绿。
+
+### P1
+
+- **checkin soft() 吞 \_\_deadline**：deadline 落在 spin/daily 等 soft 步时被 catch 吞成 null → break 走到最终 return（done/claimed 无 timed_out）→ hook 直传终态成功 → 宿主当天不再重试，剩余转数静默丢失。修复：soft 增 `error?.__deadline` 重抛，外层 catch 正确返回 partial。
+
+### P2
+
+- **errors rateMask 用原始 status 而非提升后 st**：站点用 200 信封包 code:429+认证文案时，原始 status=200 导致 rateMask=false → 有效账号被标退出。修复：改用 st === 429。
+- **usage viaConsole self={} 缺 quota 字段**：通过对象类型守卫 → usd(undefined)=0 → broke=true used:100 误判耗尽。修复：加 `self.quota==null||!Number.isFinite` 守卫，缺 quota 抛异常走未知口径。
+- **tools status/quota 对 self 缺 quota 谎报 walletUsd:0 ok:true**：同上守卫 → consoleError / ok:false。
+- **provider costOf completionRatio||1 吞 0**：输出免费模型算错价。修复：Number.isFinite 守卫。
+
+### P3
+
+- checkin runner.run maxSpins 无内部钳制 → Math.min(MAX_SPINS,...)
+- checkin spin skipped 去重 → spinAttempted 标志
+- catalog completion_ratio=0 被 ||1 吞 → Number.isFinite 守卫
+- catalog group filter 放过 enable_groups=[] → 去掉 groups.length 守卫
+- tools crew_status 顶层 resetsAt 恒 null → 从 bank 同步
+- tools status apiKey 对 JWT 账号显示令牌片段 → 仅 /^sk-/ 输出
+- tools key name slice UTF-16 码元切 → [...s].slice 码点切
+- tools key description 与实际 ensureKey 逻辑不一致 → 对齐
+- credstore stale-lock unlink 无身份校验 → 重读比对 raw
+- session else 分支 stamp 有条件更新 → 无条件 mintedAt
+- gen-models/scripts completion_ratio||1 → 同 catalog 修复
+- docs crowllm-api.md billing/subscription 与 /usage 实测形状漂移修正
+- free_models 描述补充 :free 后缀模型可能按次收费说明
+
+### Tests
+
+- 新增 12 个回归测试（deadline partial ×2、maxSpins 钳制、usage 缺 quota、tools 空数据 ×3、resetsAt、key 码点切、catalog cr=0/group filter、rateMask st B1、cleanup 真断言）
+- 总计 133/133 通过
+
 ## 0.3.5 — 2026-12-11
 
 第四轮全量 bug 审计（两个独立审计会话：接线缝隙/回归 + 真机协议矩阵/测试空转扫描）。122 项回归测试全绿。
