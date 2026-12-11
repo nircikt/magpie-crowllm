@@ -75,3 +75,21 @@ magpie quota crowllm            # 应能显示钱包 / 赠金
   或者干脆保持网页登录态，过期时重取。
 - `/api/user/token` 会返回一个 32 位串，但它**不能**当控制台令牌用（实测拿它打 `/api/user/self` 是 401），
   别拿它登录。
+
+## 长期方案：刷新 Cookie（推荐给要签到的人）
+
+访问令牌 15 分钟，刷新 Cookie 是持久凭据。插件用 Cookie 现场换 access_token，所以额度/签到一直可用。
+
+1. 浏览器登录 crowllm.com
+2. `F12` → **Application**（应用）→ 左侧 **Cookies** → `https://crowllm.com`
+3. 找 `new_api_refresh` → 复制 **Value**（约 100 字符，HttpOnly、`Path=/api/user/auth`）
+4. `magpie plugin login crowllm` → 选 **第 3 项「CrowLLM 刷新 Cookie（长期，自动续期，推荐）」** → 粘贴
+
+实测（2026-12-11，真机）：
+
+| 观察 | 结果 |
+|---|---|
+| `POST /api/user/auth/refresh` 带 Cookie | `200`，`{data:{access_token, access_expires_at}}`，并 `Set-Cookie: new_api_refresh=…`（轮换） |
+| 用同一枚旧 Cookie 再刷一次 | `200`（不是一次性，短时间内可复用） |
+| 换出的 access_token 打 `/api/user/self` | `200` |
+| 令牌寿命 | JWT `exp - iat = 900` 秒；插件提前 2 分钟换新，401 时强制刷新重试一次 |

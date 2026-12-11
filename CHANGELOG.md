@@ -1,5 +1,19 @@
 # CHANGELOG
 
+## 0.1.5 — 2026-12-11
+
+登录方式③：**刷新 Cookie（长期，自动续期）**，控制台功能不再 15 分钟就要重登一次。
+
+- 新增 `src/session.mjs`：`createConsoleSession({credential})` 统一三种凭据 ——
+  `sk-…`（不走这里）、JWT 访问令牌（原样用，过期即报 401）、刷新 Cookie（`new_api_refresh` 的值，
+  按需 `POST /api/user/auth/refresh` 换 access_token，提前 2 分钟换新，吃下并复用 Set-Cookie 的轮换）
+- `src/console.mjs` 增加 `tokenProvider`：调用方给了控制台凭据才走会话，401 时强制刷新后重试一次；
+  公开端点（`/api/crew/status`）没有凭据时仍是匿名请求
+- `index.mjs` 新增登录方式③ `CrowLLM 刷新 Cookie（长期，自动续期，推荐）`，校验拒收 sk- key 与 15 分钟令牌
+- 实测（真机）：刷新端点 200 + `Set-Cookie` 轮换 `new_api_refresh`；旧 Cookie 短时间内仍可复用（非一次性）；
+  换出的 access_token 打 `/api/user/self` 为 200
+- 测试 23 → 29 条（会话缓存、提前换新、Cookie 轮换、401 重试、JWT 过期语义、登录校验）
+
 ## 0.1.4 — 2026-12-11
 
 真机走通控制台令牌后补的实测结论。

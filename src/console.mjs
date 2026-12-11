@@ -11,8 +11,8 @@ import { ConsoleError } from "./errors.mjs"
 const TIMEOUT_MS = 20_000
 const USER_AGENT = "magpie-crowllm/0.1.0"
 
-export function createConsole({ fetchImpl = globalThis.fetch, base = "https://crowllm.com" } = {}) {
-  async function call(method, path, { token, body, signal, timeoutMs = TIMEOUT_MS } = {}) {
+export function createConsole({ fetchImpl = globalThis.fetch, base = "https://crowllm.com", tokenProvider = null } = {}) {
+  async function attempt(method, path, { token, body, signal, timeoutMs = TIMEOUT_MS } = {}) {
     const headers = { "content-type": "application/json", "user-agent": USER_AGENT, "cache-control": "no-store" }
     if (token) headers.authorization = `Bearer ${token}`
     const ctrl = new AbortController()
@@ -52,6 +52,21 @@ export function createConsole({ fetchImpl = globalThis.fetch, base = "https://cr
       return payload.data
     }
     return payload
+  }
+
+  // call：调用方给了 token（= 声明要用控制台会话）时，先换成还活着的 access_token；
+  // 401 说明令牌刚过期，强制刷新一次再重试。
+  async function call(method, path, opts = {}) {
+    if (!tokenProvider || !opts.token) return attempt(method, path, opts)
+    const token = await tokenProvider({ credential: opts.token })
+    try {
+      return await attempt(method, path, { ...opts, token })
+    } catch (error) {
+      if (error?.status !== 401) throw error
+      const fresh = await tokenProvider({ credential: opts.token, force: true })
+      if (!fresh || fresh === token) throw error
+      return attempt(method, path, { ...opts, token: fresh })
+    }
   }
 
   return {

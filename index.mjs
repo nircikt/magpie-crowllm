@@ -13,6 +13,7 @@ import { API_BASE, BASE, ICON, PROVIDER, PROVIDER_NAME, SDK, modelsForConfig, mo
 import { apiKeyOf, consoleOf, hasUnsafeChars, isConsoleToken, keyOf, looksLikeKey, whoOf } from "./src/auth.mjs"
 import { createCatalog } from "./src/catalog.mjs"
 import { createConsole } from "./src/console.mjs"
+import { createConsoleSession, isRefreshCookieValue, looksLikeJwt } from "./src/session.mjs"
 import { createCrewRunner, createCheckinHook, summarize } from "./src/checkin.mjs"
 import { errorResponse } from "./src/errors.mjs"
 import { createRelay } from "./src/relay.mjs"
@@ -33,7 +34,22 @@ export const CrowLLMPlugin = async (input = {}, options = {}) => {
     }
   }
 
-  const consoleClient = createConsole({ fetchImpl, base: BASE })
+  // 控制台会话：账号里存的可能是 sk- key、15 分钟的 access_token（JWT）、
+  // 或长期刷新 Cookie。后两者统一交给 session 换成还活着的 access_token 再打 /api/*。
+  let sessionRef = null
+  let sessionCred = ""
+  async function consoleTokenProvider({ credential, force = false } = {}) {
+    const cred = String(credential ?? "").trim()
+    if (!cred) throw new Error("这个账号没有控制台凭据（只有 sk- key）")
+    if (!sessionRef || sessionCred !== cred) {
+      sessionRef = createConsoleSession({ credential: cred, fetchImpl, base: BASE, log: logger })
+      sessionCred = cred
+      logger(`console session mode: ${sessionRef.mode}`, "debug")
+    }
+    return sessionRef.accessToken({ force })
+  }
+
+  const consoleClient = createConsole({ fetchImpl, base: BASE, tokenProvider: consoleTokenProvider })
   const catalog = createCatalog({ fetchImpl, base: BASE, log: (m) => logger(m, "debug"), userAgent: USER_AGENT })
   const runner = createCrewRunner({ consoleClient, log: logger })
   const usageReader = createUsageReader({ fetchImpl, consoleClient, log: logger })
@@ -109,6 +125,19 @@ export const CrowLLMPlugin = async (input = {}, options = {}) => {
             return isConsoleToken(s) ? undefined : "令牌太短：要复制 Authorization: Bearer 后面的完整值"
           },
           // 令牌存成账号 key；第一次用到时由 resolveApiKey 换出 sk- key（见下）
+        },
+        {
+          type: "api",
+          label: "CrowLLM 刷新 Cookie（长期，自动续期，推荐）",
+          placeholder: "new_api_refresh 的值",
+          validate: (v) => {
+            const s = String(v ?? "").trim()
+            if (/^sk-/i.test(s)) return "这是 API key，用上面那个「CrowLLM API key」方式登录"
+            if (looksLikeJwt(s)) return "这是 15 分钟的访问令牌，会过期：要么用上面那个「控制台令牌」，要么粘刷新 Cookie，才能长期自动续期"
+            if (hasUnsafeChars(s)) return "Cookie 值里混进了中文/空格/换行：只复制 new_api_refresh 的值"
+            return isRefreshCookieValue(s) ? undefined : "刷新 Cookie 太短：它应当是 16 位以上的英文数字串（DevTools → Application → Cookies → new_api_refresh）"
+          },
+          // 存成账号 key；consoleTokenProvider 用它按需换 15 分钟的 access_token
         },
       ],
 

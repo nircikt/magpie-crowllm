@@ -42,6 +42,21 @@ magpie plugin add "D:\path\to\magpie-crowllm"
 2. 复制 `sk-…` 整串（**别把说明文字一起选中**；含中文会被插件判为无效 key，见「常见报错」）
 3. magpie → 设置 → 模型 → CrowLLM → 登录 → 选 **CrowLLM API key** → 粘贴
 
+### 方式三：刷新 Cookie（长期，自动续期，推荐）
+
+控制台令牌只有 15 分钟（实测 JWT `exp - iat = 900`）。想让它一直有效，就存**更持久的刷新 Cookie**：
+`new_api_refresh`（HttpOnly，`Path=/api/user/auth`）。插件会在需要时用它调 `POST /api/user/auth/refresh`
+换出 15 分钟的 access_token，提前 2 分钟换新，并吃下站点 `Set-Cookie` 的轮换值。
+
+拿法（登录一次即可）：
+
+1. 浏览器登录 crowllm.com
+2. `F12` → **Application** → Cookies → `https://crowllm.com` → 找 `new_api_refresh` → 复制它的 **Value**
+3. magpie 里选 **CrowLLM 刷新 Cookie（长期，自动续期）** → 粘贴 → 完成
+
+> 站点会轮换刷新 Cookie，旧的短时间内仍可用（实测同一枚连刷两次都是 200）。万一哪天报 401，
+> 重新贴一次即可；聊天始终不受影响（用的是换出来的 sk- key）。
+
 ### 方式二：控制台令牌（一个字段，自动换出 sk- key）
 
 控制台令牌是浏览器会话里的 `access_token`（`Authorization: Bearer <它>`）。它**不是** API key，

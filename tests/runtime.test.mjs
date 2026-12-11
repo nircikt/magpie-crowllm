@@ -6,6 +6,8 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 
 import { accountRecord } from "../src/auth.mjs"
+import { createConsoleSession, isRefreshCookieValue } from "../src/session.mjs"
+import { createConsole } from "../src/console.mjs"
 import { MODEL_ROWS } from "../src/models.generated.mjs"
 
 const json = (body, status = 200, headers = {}) =>
@@ -20,9 +22,15 @@ const sse = (chunks) => {
   return new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } })
 }
 
+const jwtOf = (expSeconds, extra = {}) => {
+  const enc = (o) => Buffer.from(JSON.stringify(o)).toString("base64url")
+  return `${enc({ alg: "HS256", typ: "JWT" })}.${enc({ token_use: "access", exp: expSeconds, ...extra })}.sig`
+}
+const liveToken = () => jwtOf(Math.floor(Date.now() / 1000) + 3600)
+
 const authKey = () => accountRecord({ key: "sk-test-0123456789abcdef0123456789abcdef", user: { id: 7, username: "tester", group: "free" } })
 const authConsole = () =>
-  accountRecord({ key: "sk-test-0123456789abcdef0123456789abcdef", consoleToken: "console-token-abcdefghijklmnop", user: { id: 7, username: "tester" } })
+  accountRecord({ key: "sk-test-0123456789abcdef0123456789abcdef", consoleToken: liveToken(), user: { id: 7, username: "tester" } })
 
 test("config: 未登录也给全静态模型，免费货架 ≥10 且带真实 context", async () => {
   const plugin = await CrowLLMPlugin({}, { fetch: async () => json({}) })
@@ -147,7 +155,7 @@ test("relay：站点用 429 说 key 无效（实测行为）→ 归一成 401，
 test("usage：控制台会话给钱包/赠金/订阅，余额走 balance 而不是 used=0", async () => {
   const fetchImpl = async (url, init) => {
     const u = String(url)
-    assert.match(String(init?.headers?.authorization ?? ""), /^Bearer console-token/)
+    assert.match(String(init?.headers?.authorization ?? ""), /^Bearer [\w-]+\.[\w-]+\.[\w-]+$/)
     if (u.endsWith("/api/user/self")) return json({ success: true, data: { quota: 2_500_000, earned_quota: 500_000, group: "free" } })
     if (u.endsWith("/api/subscription/self")) {
       return json({
@@ -339,4 +347,111 @@ test("回归：中英混排的坏 key 不许被「剥掉中文接着用」（它
   // 正常的粘贴噪声要能自动修好
   assert.equal(headerSafe("  Bearer sk-abcdef1234567890  \n"), "sk-abcdef1234567890")
   assert.equal(headerSafe("sk-abc\u200bdef1234567890"), "sk-abcdef1234567890")
+})
+
+
+// ---- 控制台会话（刷新 Cookie ↔ 15 分钟 access_token）-------------------------
+
+
+test("session：刷新 Cookie 换出 access_token，并缓存到快过期", async () => {
+  const calls = []
+  const exp = Math.floor(Date.now() / 1000) + 3600
+  const session = createConsoleSession({
+    credential: "refreshvalue1234567890abcdef",
+    fetchImpl: async (url, init) => {
+      calls.push({ url, headers: init.headers, body: init.body })
+      return json({ data: { access_token: jwtOf(exp), access_expires_at: exp } })
+    },
+  })
+  assert.equal(session.mode, "refresh")
+  const a = await session.accessToken()
+  const b = await session.accessToken()
+  assert.equal(a, b, "第二次必须命中缓存")
+  assert.equal(calls.length, 1, "缓存期内不许重复刷新")
+  assert.equal(calls[0].url, "https://crowllm.com/api/user/auth/refresh")
+  assert.match(calls[0].headers.cookie, /^new_api_refresh=refreshvalue1234567890abcdef$/)
+  assert.match(calls[0].headers.origin, /crowllm\.com/, "站点要求 Origin，否则 403 AUTH_ORIGIN_FORBIDDEN")
+})
+
+test("session：快过期时自动换新，且吃下轮换后的 Cookie", async () => {
+  let clock = 1_700_000_000_000
+  const sent = []
+  let n = 0
+  const session = createConsoleSession({
+    credential: "firstrefreshvalue000001",
+    now: () => clock,
+    fetchImpl: async (url, init) => {
+      sent.push(init.headers.cookie)
+      n++
+      const exp = Math.floor(clock / 1000) + 900
+      return json({ data: { access_token: jwtOf(exp), access_expires_at: exp } }, 200, {
+        "set-cookie": `new_api_refresh=rotatedvalue${n}0000000000; Path=/api/user/auth; HttpOnly; Secure`,
+      })
+    },
+  })
+  await session.accessToken()
+  clock += 60_000
+  await session.accessToken()
+  assert.equal(sent.length, 1, "10 分钟内不该再刷新")
+  clock += 800_000
+  await session.accessToken()
+  assert.equal(sent.length, 2, "临近过期要刷新")
+  assert.match(sent[1], /rotatedvalue1/, "必须用 Set-Cookie 轮换后的新值")
+})
+
+test("session：JWT 凭据不刷新，过期后才报 401", async () => {
+  let clock = 1_700_000_000_000
+  const session = createConsoleSession({
+    credential: jwtOf(Math.floor(clock / 1000) + 900),
+    now: () => clock,
+    fetchImpl: async () => { throw new Error("不该发刷新请求") },
+  })
+  assert.equal(session.mode, "access")
+  const token = await session.accessToken()
+  assert.equal(token, session.accessToken && (await session.accessToken()))
+  assert.equal(token.split(".").length, 3)
+  clock += 3_600_000
+  await assert.rejects(() => session.accessToken(), /控制台会话已过期/)
+})
+
+test("session：isRefreshCookieValue 只收 Cookie 形态", () => {
+  assert.equal(isRefreshCookieValue("refreshvalue1234567890"), true)
+  assert.equal(isRefreshCookieValue("sk-test-0123456789abcdef0123456789abcdef"), false)
+  assert.equal(isRefreshCookieValue(jwtOf(1800000000)), false)
+  assert.equal(isRefreshCookieValue("中文值不应该进来aaaaaaaa"), false)
+  assert.equal(isRefreshCookieValue("short"), false)
+})
+
+test("console：tokenProvider 先把 Cookie 换成 Bearer，401 时强制刷新后重试一次", async () => {
+  const seen = []
+  let minted = 0
+  let selfCalls = 0
+  const consoleClient = createConsole({
+    fetchImpl: async (url, init) => {
+      seen.push({ url, auth: init.headers.authorization })
+      if (String(url).endsWith("/api/user/self")) {
+        selfCalls++
+        if (selfCalls === 1) return json({ success: false, code: "AUTH_UNAUTHORIZED", message: "expired" }, 401)
+        return json({ success: true, data: { id: 7 } })
+      }
+      return json({}, 404)
+    },
+    tokenProvider: async ({ credential, force = false } = {}) => {
+      assert.equal(credential, "refreshvalue1234567890", "provider 必须拿到调用方的凭据")
+      minted++
+      return `tok-${minted}${force ? "-forced" : ""}`
+    },
+  })
+  const data = await consoleClient.self({ token: "refreshvalue1234567890" })
+  assert.equal(data.id, 7)
+  assert.equal(selfCalls, 2, "401 后必须重试一次")
+  assert.match(seen.at(-1).auth, /^Bearer tok-2-forced$/, "重试必须用强制刷新出来的新令牌")
+})
+
+test("登录校验：刷新 Cookie 方式拒收 sk- key / 15 分钟令牌，收下合法 Cookie 值", async () => {
+  const plugin = await CrowLLMPlugin({}, { fetch: async () => json({}) })
+  const m3 = plugin.auth.methods[2]
+  assert.match(String(m3.validate("sk-test-0123456789abcdef0123456789abcdef")), /API key/)
+  assert.match(String(m3.validate(jwtOf(1800000000))), /15 分钟/)
+  assert.equal(m3.validate("refreshvalue1234567890abcdef"), undefined)
 })
