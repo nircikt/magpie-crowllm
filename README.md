@@ -120,6 +120,29 @@ magpie plugin add "D:\path\to\magpie-crowllm"
 
 > 没有账号密码可用（站点 `password_register_enabled: false` + Turnstile），所以「真 key 的完整对话」这一条
 > 只能等你自己登录后跑：`magpie plugin login crowllm` → 贴 key → `magpie provider test crowllm`。
+### SSE 逐帧实测（网关 → 插件 relay → 上游）
+
+用一个只换上游地址的临时探针插件（provider `crowllmsse`，上游指向本机 mock，每 150ms 吐一帧，共 6 帧 + `[DONE]`）
+把同一份 `src/relay.mjs` 接到真实网关上跑通，客户端逐帧打时间戳：
+
+```
+status 200 · content-type text/event-stream; charset=utf-8 · headers +206ms
++ 206ms  frame#1
++ 206ms  frame#2
++ 354ms  frame#3
++ 505ms  frame#4
++ 659ms  frame#5
++ 814ms  frame#6
++ 814ms  frame#7  data: [DONE]
+done: 7 frames in 817ms
+```
+
+间隔 ≈150ms 与 mock 的写入节奏一致 → relay **没有把流缓冲成一整块**，`text/event-stream`、
+`[DONE]` 都原样透传；`magpie provider test crowllmsse` 同时 `✓ chat 12 ms`。
+探针与 mock 用完即删（插件 `rm`、账号记录清除、临时目录删除），不留痕。
+
+> CrowLLM 自己的**带 key 的流式**仍需你的账号：站点 `password_register_enabled = false`（只剩 GitHub/Google/Discord
+> OAuth + Turnstile），我没有可用凭据，所以这一段留给你的 key 去跑（命令见上）。其余链路已实测到位。
 ## 开发
 
 ```bash
