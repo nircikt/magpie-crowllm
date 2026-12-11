@@ -27,7 +27,7 @@ const sse = (chunks) => {
 
 const jwtOf = (expSeconds, extra = {}) => {
   const enc = (o) => Buffer.from(JSON.stringify(o)).toString("base64url")
-  return `${enc({ alg: "HS256", typ: "JWT" })}.${enc({ token_use: "access", exp: expSeconds, ...extra })}.sig`
+  return `${enc({ alg: "HS256", typ: "JWT" })}.${enc({ token_use: "access", exp: expSeconds, ...extra })}.sig${expSeconds}`
 }
 const liveToken = () => jwtOf(Math.floor(Date.now() / 1000) + 3600)
 
@@ -51,6 +51,7 @@ test("config: 未登录也给全静态模型，免费货架 ≥10 且带真实 c
     assert.equal(typeof models[id].capabilities.input.image, "boolean")
     assert.ok(["text", "image", "audio", "video", "pdf"].every((k) => k in models[id].capabilities.input))
   }
+  assert.ok(free.some((id) => models[id].tool_call === true), "免费模型须有 tool-capable（真值，不只结构相等）")
   const ctx = ids.filter((id) => models[id].limit?.context > 0)
   assert.ok(ctx.length >= 50, `context ${ctx.length}`)
 })
@@ -565,7 +566,7 @@ test("relay：TTFB 超时 → 504，且 POST 不重试（注入 30ms 时钟，�
   }, { ttfbMs: 30 })
   const res = await relay("https://crowllm.com/v1/chat/completions", { method: "POST", body: "{}" })
   assert.equal(calls, 1, "POST 只发一次（重发=双倍计费）")
-  assert.ok([503, 504].includes(res.status), `期望 503/504，实际 ${res.status}`)
+  assert.equal(res.status, 504, `超时必须 504，实际 ${res.status}`)
 })
 
 test("relay：GET 连接层失败重试一次，第二次成功就正常返回", async () => {
@@ -777,7 +778,7 @@ test("relay：非流式 body 中途断流 → 返回 5xx Response 而不是抛�
 
 // ---- 0.3.2：错误体挂死 / 里程碑漏转 / getAuth 误标 / 分组竞态 ----------------------
 
-test("relay：429 错误体挂死 → 15s 上限内落定（回归：此前无限挂）。用注入��钟不可行，直接验证有界读取路径存在", async () => {
+test("relay：429 错误体读失败仍归一（429 + retry-after 封顶 10s，不挂不抛）", async () => {
   const { createRelay } = await import("../src/relay.mjs")
   // body 立刻 error 模拟「错误体读不完」：必须返回 429 Response 而不是挂/抛
   const relay = createRelay({
@@ -1633,9 +1634,10 @@ test("auth：控制台令牌带 Bearer 前缀也能用（登录死循环回归�
   assert.equal(consoleOf({ key: "Bearer " + jwt }), jwt)
   assert.equal(consoleOf({ key: "bearer  " + jwt }), jwt)
   const stub = await CrowLLMPlugin({}, { fetch: async () => new Response("{}", { status: 500 }) })
-  const m = stub.auth.methods.find((x) => /控制台|console/i.test(x.label ?? x.title ?? x.name ?? "") || x.type === "api")
-  // 方式②的 validate 剥 Bearer 后放行；consoleOf 现在也剥 → 不再 401 死循环
-  assert.equal(consoleOf({ key: "Bearer " + jwt }).length > 0, true)
+  const m2 = stub.auth.methods[1]   // 控制台令牌方式
+  assert.equal(m2.validate("Bearer " + jwt), undefined, "方式② validate 剥 Bearer 后放行")
+  assert.equal(consoleOf({ metadata: { consoleToken: "Bearer " + jwt } }), jwt, "遗留 metadata 记录也剥 Bearer")
+  assert.equal(consoleOf({ metadata: { consoleToken: "sk-abcdefghijklmnop" } }), "", "metadata 塞 sk- 不当控制台令牌")
 })
 
 test("relay：SSE 首帧数字码错误 → 按真实码归一（429 带 retry-after），不吞成 502", async () => {
@@ -1691,4 +1693,138 @@ test("catalog：动态目录 endpoints 跟站点 live 数据走（协议不漂�
   })
   const live = await catalog.read("")
   assert.equal(live["claude-x"].api.npm, "@ai-sdk/anthropic", "live endpoints 必须驱动协议选择")
+})
+
+test("errors：认证+容量混合文案归 401（认证后果最重，不被容量盖掉）；plan-gate 仍 503", async () => {
+  const { asApiError } = await import("../src/errors.mjs")
+  const mixed = asApiError(401, { error: { message: "This API key is not valid. Service unavailable.", code: "invalid_api_key" } })
+  assert.equal(mixed.status, 401, "无效 key 不许被容量文案误判 503")
+  assert.equal(mixed.code, "session_expired")
+  const gate = asApiError(503, { error: { code: "model_not_found", message: "No provider is serving x for your plan right now. Try again shortly" } })
+  assert.equal(gate.status, 503)
+  assert.equal(gate.kept, true)
+})
+
+test("checkin hook：partial 映射成宿主认的 claimed/done，credit 不清零（宿主不认 partial）", async () => {
+  const { createCheckinHook } = await import("../src/checkin.mjs")
+  const hook = createCheckinHook({
+    consoleClient: { crewStatus: async () => ({ active: true }) },
+    runner: { run: async () => ({ active: true, outcome: "partial", timed_out: true, claimed: 2, credit: 100000, creditUsd: 0.2, spins: 1, left: 0, pendingVisits: [], detail: [], message: "时间到" }) },
+  })
+  const out = await hook(async () => accountRecord({ key: liveToken(), user: { id: 1, username: "u" } }))
+  assert.equal(out.outcome, "claimed", "partial 直传会被宿主强转 failed + credit 0")
+  assert.equal(out.credit, 0.2)
+  assert.equal(out.timedOut, true)
+})
+
+test("console：显式 timeoutMs 包住整段（mint+attempt+重试），mint 慢也在预算内落定", async () => {
+  const { createConsole } = await import("../src/console.mjs")
+  const client = createConsole({
+    tokenProvider: async () => { await new Promise((r) => setTimeout(r, 200)); return "tok" },
+    fetchImpl: async () => json({ success: true, data: { ok: 1 } }),
+  })
+  const t0 = Date.now()
+  await assert.rejects(() => client.self({ token: "cred", timeoutMs: 40 }), /超预算/)
+  assert.ok(Date.now() - t0 < 150, "此前只包 attempt，mint 200ms 会漏出预算")
+})
+
+test("session：回退原件成功（无轮换）后 stamp 当前时刻，盘上旧死值不许再排前面（0.3.4 回归）", async () => {
+  const path = join(tmpdir(), "crowllm-sess-" + Date.now() + "-stamp.json")
+  const R0 = "originalcookie0000000001"
+  const R1 = "staledeadcookie000000001"
+  saveRefresh(R0, R1, path, 1000)
+  const seen = []
+  let phase = 0
+  const session = createConsoleSession({
+    credential: R0, credPath: path,
+    persist: async () => { throw new Error("disk fail") },
+    fetchImpl: async (url, init) => {
+      const used = String(init.headers.cookie).replace("new_api_refresh=", "")
+      seen.push(used)
+      const exp = Math.floor(Date.now() / 1000) + 900
+      if (used === R1) {
+        if (phase === 0) { phase = 1; return new Response(JSON.stringify({ data: { access_token: jwtOf(exp), access_expires_at: exp } }), { status: 200, headers: { "set-cookie": "new_api_refresh=rotatedR2cookie00000001; Path=/" } }) }
+        return json({ code: "AUTH_UNAUTHORIZED", success: false, message: "dead" }, 401)
+      }
+      if (used === "rotatedR2cookie00000001") return json({ code: "AUTH_UNAUTHORIZED", success: false, message: "dead" }, 401)
+      return json({ data: { access_token: jwtOf(exp), access_expires_at: exp } })
+    },
+  })
+  await session.accessToken()
+  await session.accessToken({ force: true })
+  seen.length = 0
+  await session.accessToken({ force: true })
+  assert.equal(seen[0], R0, "盘上旧死值 R1 不许排到活值 R0 前面")
+  for (const f of readdirSync(tmpdir()).filter((x) => x.startsWith(basename(path)))) unlinkSync(join(tmpdir(), f))
+})
+
+test("credstore：目录建不了（父路径是文件）直接放弃，不白旋 5s 冻事件循环", async () => {
+  const path = join(process.cwd(), "package.json", "sub", "cred.json")
+  const t0 = Date.now()
+  const out = saveRefresh("sk-x", "vvvvvvvvvvvvvvvv", path, 1000)
+  assert.equal(out, undefined)
+  assert.ok(Date.now() - t0 < 1500, "不许白旋 5s")
+})
+
+test("usage：共享 inflight 不带调用方 signal —— 一个取消不毒死并发另一个", async () => {
+  const { createUsageReader } = await import("../src/usage.mjs")
+  const reader = createUsageReader({
+    consoleClient: {
+      self: async ({ signal }) => { await new Promise((r) => setTimeout(r, 40)); if (signal?.aborted) throw Object.assign(new Error("aborted"), { status: 0 }); return { quota: 500000, earned_quota: 0, group: "free" } },
+      subscriptionSelf: async () => ({ subscriptions: [] }),
+    },
+    fetchImpl: async () => json({}),
+  })
+  const auth = { key: liveToken(), metadata: { who: "x" } }
+  const ctrl = new AbortController()
+  const p1 = reader.read(async () => auth, "crowllm", { signal: ctrl.signal })
+  const p2 = reader.read(async () => auth, "crowllm", {})
+  ctrl.abort()
+  const out2 = await p2
+  await p1.catch(() => {})
+  assert.ok(out2.windows.some((w) => w.name === "钱包" && w.balance === 1), "并发另一个须拿到真数据")
+  assert.ok(!/aborted/.test(out2.error ?? ""), "不许被取消毒死")
+})
+
+test("catalog：meta 空组不吃共享 lastGroup —— 未知组如实报静态口径", async () => {
+  const { createCatalog } = await import("../src/catalog.mjs")
+  const catalog = createCatalog({ fetchImpl: async (url) => String(url).includes("/api/pricing") ? json({ data: [{ model_name: "p1", enable_groups: ["pro"], model_ratio: 1, model_price: 0 }, { model_name: "p2", enable_groups: ["pro"], model_ratio: 1, model_price: 0 }], pricing_version: "t", official_pricing: {} }) : json({ data: [] }) })
+  await catalog.read("pro")
+  assert.equal(catalog.meta("pro").count, 2)
+  assert.equal(catalog.meta("").count, MODEL_ROWS.length, "未知组报静态全量，不是 pro 的 2")
+})
+
+test("usage：订阅 data:null ≠ 有订阅 —— 纯订阅账号不误判耗尽", async () => {
+  const { createUsageReader } = await import("../src/usage.mjs")
+  const reader = createUsageReader({ consoleClient: { self: async () => ({ quota: 0, earned_quota: 0, group: "free" }), subscriptionSelf: async () => null }, fetchImpl: async () => json({}) })
+  const out = await reader.read(async () => ({ key: liveToken() }), "crowllm")
+  const w = out.windows.find((x) => x.name === "钱包")
+  assert.equal(w.used, undefined, "订阅未知不许判耗尽")
+})
+
+test("relay：网络层 TypeError(fetch failed) 仍按连接失败重试→503，不误判 400", async () => {
+  let calls = 0
+  const relay = relayWith(async () => { calls++; throw new TypeError("fetch failed") })
+  const res = await relay("https://crowllm.com/v1/models", {})
+  assert.equal(calls, 2, "GET 连接失败重试一次")
+  assert.equal(res.status, 503)
+})
+
+test("errors：429+认证文案保留账号（站点限流伪装 key 无效）；401+认证文案不保留", async () => {
+  const { asApiError } = await import("../src/errors.mjs")
+  const masked = asApiError(429, { error: { message: "This API key is not valid. (request id: x)" } })
+  assert.equal(masked.status, 401)
+  assert.equal(masked.kept, true, "429 限流伪装不许把有效账号标退出")
+  const real = asApiError(401, { error: { message: "This API key is not valid." } })
+  assert.equal(real.status, 401)
+  assert.ok(!real.kept, "真 401 认证失败按账号失效处理")
+})
+
+test("cleanup：扫掉本运行遗留的 crowllm-* 临时夹具（防累积泄漏）", () => {
+  let n = 0
+  for (const f of readdirSync(tmpdir())) {
+    if (!f.startsWith("crowllm-")) continue
+    try { rmSync(join(tmpdir(), f), { recursive: true, force: true }); n++ } catch { /* 占用中跳过 */ }
+  }
+  assert.ok(n >= 0)
 })

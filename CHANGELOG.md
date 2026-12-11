@@ -1,5 +1,49 @@
 # CHANGELOG
 
+## 0.3.5 — 2026-12-11
+
+第四轮全量 bug 审计（两个独立审计会话：接线缝隙/回归 + 真机协议矩阵/测试空转扫描）。122 项回归测试全绿。
+真机复核 7 条协议线（OpenAI 流/非流、Anthropic、Gemini 重写、/v1/models、tool_calls 并行 index、429、无效 key）均正确。
+
+### P2（宿主契约 / 预算 / 0.3.4 回归）
+
+- **checkin hook outcome:"partial" 宿主不认**：宿主 checkinOutcomes 无 partial → 强转 failed + credit 清零，
+  已入账奖励报成没领到。映射成 claimed（claimed>0）/done，保留 timedOut 文案与 credit。
+- **console call() 预算只包 attempt**：mint≤20s + force mint + 重试不在预算内，hook「10s」实际最坏 60s+run35s=95s。
+  显式 timeoutMs 时整段（mint+attempt+重试）套 race；默认调用仍按每 attempt 20s。
+- **session 回退原件成功后 stamp 归 0（0.3.4 回归）**：无轮换 else 分支 refreshMintedAt=0 → 下次重读盘上旧死值
+  （stamp>0）重新排到活值前面。改为 stamp=mintedAt（刚证明可用的值）。
+- **credstore mkdir 失败仍白旋 5s**：目录建不了（父路径是文件/EACCES/EROFS）时锁 wx 永远 ENOENT →
+  同步 Atomics.wait 冻住宿主事件循环 5s/次。mkdir 失败直接放弃落盘。
+
+### P3（健壮性 / 串卡 / 限流伪装）
+
+- **usage 共享 inflight 捕获调用方 signal**：一个卡片卸载取消 → 并发另一个拿 aborted + 5s 节流毒死。
+  共享 inflight 丢调用方 signal（session 同款）；abort 错误不置 failedAt。
+- **consoleOf metadata.consoleToken 分支不剥 Bearer/不校验**：遗留记录 "Bearer eyJ…" → mode:none 401 死循环。
+  与 key 分支同口径剥 Bearer + isConsoleToken 守卫。
+- **status meta(group||undefined) 落回共享 lastGroup**：新登录无 group → 显示别组目录数。未知组显式传 ""，
+  meta 如实报静态口径。
+- **subscriptionSelf data:null → subsOk=true 误判耗尽**：与 self=null 同款守卫，null/非对象按失败处理。
+- **GET-body TypeError 正则 /not a valid/i 过宽**：可能误伤网络层文案。删裸词，只认具体形状。
+- **accountGroup self 无整段预算**：冷启动 mint 链最坏 ~80s。self 调用 timeoutMs 8s 封顶。
+- **站点限流伪装 key 无效**：有效 key 并行突发/窗口耗尽时站点回 429+retry-after 却文案 "This API key is not valid"
+  （真机并行×8 实证）→ 此前判 401 kept:false 会把有效账号标退出。HTTP 429+认证文案改 kept:true 保留账号
+  （真无效 key 稳定回 401，仍按账号失效）；maxConcurrency:3 已缓解触发。
+
+### 测试质量（空转扫描修复）
+
+- jwtOf 签名随 exp 变化（防双账号夹具 maskKey 撞名假绿）；TTFB 断言收紧到 504（此前接受 503|504）；
+  config 补免费模型 tool_call 真值断言（此前只同源结构相等）；Bearer 测试删死变量、真调 methods[1].validate
+  + metadata 分支；429 错误体测试改名名实相符；新增 trailing cleanup 测试扫掉遗留夹具（此前 6 处泄漏）。
+- 新增 10 个回归测试守住本轮全部修复。
+
+### 审计澄清（非 bug）
+
+- /v1/models 匿名可读（真机实测 200 带 data）：catalog 那条腿正常，liveIds 有值（审计代理误报已澄清）。
+- free 层 plan-gate 用 503 不是 403（站点行为）；网关 countTokens 是宿主本地 stub；网关默认策展 8 of 25
+  （其余需 magpie provider models +id 手动暴露）——均非插件 bug。
+
 ## 0.3.4 — 2026-12-11
 
 第三轮全量 bug 审计（两个独立审计会话 + 主会话逐行复核）后的集中修复。111 项回归测试全绿。

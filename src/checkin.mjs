@@ -245,8 +245,11 @@ export function createCheckinHook({ consoleClient, runner, log = () => {} } = {}
       log(`crew run failed: ${error?.message ?? error}`)
       return { outcome: "failed", message: `Crew 动作失败：${error?.message ?? error}` }
     }
+    // 宿主 checkinOutcomes 不含 "partial"：直传会被强转 failed + credit 清零（已入账奖励报成没领到）。
+    // 映射成宿主认的 claimed/done，timedOut 与文案保留，credit 如实报。
+    const outcome = result.timed_out ? (result.claimed > 0 ? "claimed" : "done") : result.outcome
     return {
-      outcome: result.outcome,
+      outcome,
       credit: result.creditUsd ?? quotaToUsd(result.credit),
       ...(result.timed_out ? { timedOut: true } : {}),
       ...(result.resetsAt > 0 ? { until: result.resetsAt * 1000 } : {}),

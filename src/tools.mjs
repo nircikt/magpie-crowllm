@@ -110,7 +110,7 @@ export function createTools({ consoleClient, catalog, runner, storePath = DEFAUL
         if (!acc) {
           return { signedIn: false, site: "https://crowllm.com", hint: "在 magpie 里登录 CrowLLM：贴 sk- key，或用「刷新 Cookie」方式长期登录", accounts }
         }
-        const meta = catalog.meta(acc.auth?.metadata?.user?.group || undefined)   // 别拿别的账号刚读的组
+        const meta = catalog.meta(acc.auth?.metadata?.user?.group ?? "")   // 未知组传 ""：如实报静态口径，不吃共享 lastGroup（别组的目录）
         const out = {
           signedIn: true,
           site: "https://crowllm.com",

@@ -458,7 +458,7 @@ export function createRelay({ fetchImpl, getAuth, tokenOf, getHeaders = () => ({
       } catch (error) {
         lastError = error
         // 非法请求形状（GET 带 body / 坏 URL）：调用方错误，重试无意义，也不是上游网络故障
-        if (error?.name === "TypeError" && /cannot have body|invalid header|invalid url|failed to parse|not a valid/i.test(String(error?.message ?? ""))) {
+        if (error?.name === "TypeError" && /cannot have body|invalid header|invalid url|failed to parse/i.test(String(error?.message ?? ""))) {
           lastError = new ApiError(400, CODES.invalidRequest, `请求不合法：${error.message}`)
           break
         }

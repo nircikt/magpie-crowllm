@@ -38,7 +38,7 @@ export function createUsageReader({ fetchImpl = globalThis.fetch, consoleClient,
     const subsP = subsCache.value && subsCache.by === who && now - subsCache.at < 600_000
       ? Promise.resolve(subsCache.value).then((v) => { subsOk = true; return v })
       : consoleClient.subscriptionSelf({ token, signal })
-        .then((v) => { subsOk = true; subsCache = { at: Date.now(), by: who, value: v }; return v })
+        .then((v) => { subsOk = !!(v && typeof v === "object"); subsCache = { at: Date.now(), by: who, value: v }; return v })   // data:null ≠ 有订阅
         .catch(() => { subsOk = subsCache.by === who && subsCache.value != null; return subsOk ? subsCache.value : null })
     const [self, subs] = await Promise.all([
       consoleClient.self({ token, signal }).catch((e) => ({ __error: e })),
@@ -159,14 +159,16 @@ export function createUsageReader({ fetchImpl = globalThis.fetch, consoleClient,
         if (consoleInflight.has(who)) return consoleInflight.get(who)
         const p = (async () => {
         try {
-          const value = await viaConsole(auth, options)
+          // 共享 inflight 不带调用方 signal（session.accessToken 同款）：一个卡片卸载取消，
+          // 不该让并发的另一个调用方拿到 aborted，更不该把 aborted 记成失败节流 5s
+          const value = await viaConsole(auth, { ...options, signal: undefined })
           cachedValue = value
           cachedAt = Date.now()
           cachedBy = who
           failedAt = 0
           return value
         } catch (error) {
-          if (error?.status !== 401) { failedAt = Date.now(); failedBy = who }
+          if (error?.status !== 401 && !/abort|cancel/i.test(String(error?.message ?? ""))) { failedAt = Date.now(); failedBy = who }
           if (error?.status === 401) {
             // 控制台令牌过期 ≠ sk- key 失效：保留账号，只提示重新贴令牌
             return {

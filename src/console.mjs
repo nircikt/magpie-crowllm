@@ -73,18 +73,28 @@ export function createConsole({ fetchImpl = globalThis.fetch, base = "https://cr
   // 401 说明令牌刚过期，强制刷新一次再重试。401 = 请求在鉴权层被拒、服务端零副作用，
   // 所以写端点重试也安全（与「chat POST 绝不重试」不矛盾：那是怕 200/超时的计费歧义）。
   async function call(method, path, opts = {}) {
-    if (!tokenProvider || !opts.token) return attempt(method, path, opts)
-    const token = await tokenProvider({ credential: opts.token })
-    try {
-      return await attempt(method, path, { ...opts, token })
-    } catch (error) {
-      if (error?.status !== 401) throw error
-      let fresh
-      try { fresh = await tokenProvider({ credential: opts.token, force: true }) }
-      catch { throw error }   // 刷新网络错不能掩盖原始 401（上层要的是「重新登录」提示）
-      if (!fresh || fresh === token) throw error
-      return attempt(method, path, { ...opts, token: fresh })
-    }
+    const flow = (async () => {
+      if (!tokenProvider || !opts.token) return attempt(method, path, opts)
+      const token = await tokenProvider({ credential: opts.token })
+      try {
+        return await attempt(method, path, { ...opts, token })
+      } catch (error) {
+        if (error?.status !== 401) throw error
+        let fresh
+        try { fresh = await tokenProvider({ credential: opts.token, force: true }) }
+        catch { throw error }   // 刷新网络错不能掩盖原始 401（上层要的是「重新登录」提示）
+        if (!fresh || fresh === token) throw error
+        return attempt(method, path, { ...opts, token: fresh })
+      }
+    })()
+    // 显式 timeoutMs（hook/checkin 每跳预算）必须包住【整段】：mint≤20s + attempt + force mint + 重试
+    // 此前只包 attempt，hook「10s」实际最坏 60s。默认调用（无显式预算）仍按每 attempt 20s。
+    const budget = opts.timeoutMs
+    if (!budget) return flow
+    let rej
+    const guard = new Promise((_, r) => { rej = r })
+    const t = setTimeout(() => rej(new ConsoleError(0, `CrowLLM 控制台调用超预算（${budget}ms）`)), budget)
+    try { return await Promise.race([flow, guard]) } finally { clearTimeout(t) }
   }
 
   return {

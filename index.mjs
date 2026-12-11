@@ -76,7 +76,7 @@ export const CrowLLMPlugin = async (input = {}, options = {}) => {
     if (groupInflight.has(fp)) return groupInflight.get(fp)
     const p = (async () => {
       try {
-        const self = await consoleClient.self({ token })
+        const self = await consoleClient.self({ token, timeoutMs: 8_000 })   // 整段预算：mint 链+attempt 封顶 8s，冷列表不恒回退
         const group = typeof self?.group === "string" ? self.group : ""
         if (group) groupCache.set(fp, { at: Date.now(), value: group })
         return group || hit?.value || ""

@@ -60,8 +60,9 @@ const LOCK_POLL_MS = 40
 const sleepSync = (ms) => { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms) }
 function withLock(path, fn) {
   const lock = `${path}.lock`
-  // 目录必须先建：不然锁文件 wx 永远 ENOENT → 每次落盘白旋 5s 后静默丢弃（便携环境实测）
-  try { mkdirSync(dirname(path), { recursive: true }) } catch { /* 建不了目录就让锁失败、放弃落盘 */ }
+  // 目录必须先建：建不了（父路径是文件/EACCES/EROFS）直接放弃 —— 否则锁 wx 永远 ENOENT，
+  // 同步 Atomics.wait 白旋 5s 冻住宿主整个事件循环（实测 5009ms 零落盘）
+  try { mkdirSync(dirname(path), { recursive: true }) } catch { return undefined }
   const token = `${process.pid} ${Date.now()} ${Math.random().toString(36).slice(2)}`
   const tryAcquire = () => {
     try { writeFileSync(lock, token, { flag: "wx" }); return true }

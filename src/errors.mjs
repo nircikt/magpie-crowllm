@@ -75,15 +75,23 @@ export function asApiError(status, payload) {
 
   if (PLAN_GATE.test(msg))
     return new ApiError(403, CODES.modelUnavailable, msg, { kept: true })
+  // 认证失败最先判（仅次于 plan-gate）：后果最重（标账号/触发重新登录），不能被容量文案盖掉。
+  // CrowLLM 对无效 key 有时回 401、有时回 429（实测），文案比状态码可靠；站点会用 200 信封 / 429
+  // 说「key 无效 / AUTH_UNAUTHORIZED」。混合文案（"key is not valid. Service unavailable."）必须归 401。
+  const authSaid = AUTH_FAIL.test(code) || AUTH_FAIL.test(msg)
+  if (authSaid) {
+    // 站点限流（并行突发/每分钟窗口耗尽）会回 429+retry-after 却伪装成 "This API key is not valid"
+    // （实测有效 key 并行×8 全中）。HTTP 429 时保留账号（kept），别把有效账号标成退出登录；
+    // 真无效 key 更稳定回 401/无 retry-after 的 429，仍按认证失败处理。maxConcurrency:3 已缓解触发。
+    const rateMask = status === 429
+    return new ApiError(401, CODES.sessionExpired, msg || "API key 无效或已停用", rateMask ? { kept: true } : {})
+  }
   // 容量/计划文案必须先于 model_not_found 码：站点 plan-gate 信封带 code:"model_not_found"
-  // （实测 503 "No provider is serving … for your plan right now"），先判码会 404 错误搁置模型
+  // （实测 503 "No provider is serving … for your plan right now"），先判码会 404 错误搁置模型。
+  // plan-gate 文案不含认证词，放在 AUTH_FAIL 之后不影响它归 503。
   if (CAPACITY.test(code) || CAPACITY.test(msg))
     return new ApiError(503, CODES.upstream, msg || "上游繁忙，请稍后重试", { kept: true })
-  // 认证失败：CrowLLM 对无效 key 有时回 401、有时回 429（实测），文案比状态码可靠。
-  // 站点会用 200 信封 / 429 说「key 无效 / AUTH_UNAUTHORIZED」，所以文案优先、不限状态码。
-  const authSaid = AUTH_FAIL.test(code) || AUTH_FAIL.test(msg)
-  if (authSaid)
-    return new ApiError(401, CODES.sessionExpired, msg || "API key 无效或已停用")
+
   if (MODEL_ONLY.test(code) || MODEL_ONLY.test(msg))
     return new ApiError(404, CODES.modelUnavailable, msg || "模型不可用")
   // 401 但没有认证信号（Cloudflare/代理 HTML、网关抖动）：保留账号。

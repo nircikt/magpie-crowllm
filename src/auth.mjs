@@ -18,7 +18,11 @@ export function keyOf(auth) {
 //  再由 loader 换出真正的 sk- key —— 见 resolveApiKey）
 export function consoleOf(auth) {
   const t = auth?.metadata?.consoleToken
-  if (typeof t === "string" && t.trim()) return t.trim()
+  if (typeof t === "string" && t.trim()) {
+    // 遗留/手工导入记录可能带 Bearer 前缀或塞了 sk-：与 key 分支同口径净化 + 校验
+    const clean = t.trim().replace(/^\s*bearer\s+/i, "")
+    if (isConsoleToken(clean)) return clean
+  }
   // 登录校验剥 Bearer 后放行，存储却可能原样带前缀：这里不剥就 consoleOf=""→ loader 401 死循环
   const k = keyOf(auth).replace(/^\s*bearer\s+/i, "")
   return isConsoleToken(k) ? k : ""

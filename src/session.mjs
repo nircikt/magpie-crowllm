@@ -148,7 +148,9 @@ export function createConsoleSession({
       await persistRotated(rotated, mintedAt)
       log("refreshed the console session cookie (rotated)", "debug")
     } else {
-      if (cookieValue !== refresh) refreshMintedAt = 0
+      // 刚证明可用的 cookie 要 stamp 当前时刻：归 0 会让盘上旧死值（stamp>0）下次重读时
+      // 重新排到活值前面（0.3.4 mintedAt 守卫的回归）
+      if (cookieValue !== refresh) refreshMintedAt = mintedAt
       refresh = cookieValue
     }
     access = token
