@@ -57,8 +57,12 @@ export const CrowLLMPlugin = async (input = {}, options = {}) => {
   // 分组缓存按凭据指纹隔离（切号不串分组）+ inflight 去重（并发 read 只打一次 /api/user/self）
   const groupCache = new Map()   // fp -> { at, value }
   const groupInflight = new Map()
+  // 冷启动竞态：宿主可能先调 provider.models 再调 auth.loader（getAuthRef 还是 null）。
+  // models() 把自己收到的 auth 留作兜底，否则首次目录按「无分组」加载并缓存 10 分钟，
+  // free 账号会看到全部 pro-only 模型（实测 96 of 96 而不是 24）。
+  let modelsAuthHint = null
   async function accountGroup() {
-    const auth = await authOrNull()
+    const auth = (await authOrNull()) ?? modelsAuthHint
     const token = auth ? consoleOf(auth) : ""
     if (!token) return ""
     const fp = fingerprint(token)
@@ -285,6 +289,7 @@ export const CrowLLMPlugin = async (input = {}, options = {}) => {
     provider: {
       id: PROVIDER,
       async models(_provider, { auth } = {}) {
+        if (auth) modelsAuthHint = auth
         const live = await catalog.read()
         if (live && Object.keys(live).length > 0) return live
         // 目录拉不到时用生成表（含真实 context/模态，不是占位）；标记 fellBack 让宿主短缓存

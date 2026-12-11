@@ -1091,3 +1091,21 @@ test("checkin：hook 复用已取的 crew/status，一次签到只打一次状�
   assert.equal(out.outcome, "inactive")
   assert.equal(statusCalls, 1)
 })
+
+test("index：冷启动先 models 后 loader —— 用调用方 auth 兜底，free 账号不见 pro 模型", async () => {
+  const fetchImpl = async (url) => {
+    const u = String(url)
+    if (u.includes("/api/user/self")) return json({ success: true, data: { group: "free" } })
+    if (u.includes("/api/pricing")) return json({ data: [
+      { model_name: "a:free", enable_groups: ["free"], model_ratio: 0, model_price: 0 },
+      { model_name: "b-pro", enable_groups: ["pro"], model_ratio: 1, model_price: 0 },
+    ] })
+    if (u.includes("/v1/models")) return json({ data: [] })
+    return json({}, 404)
+  }
+  const plugin = await CrowLLMPlugin({}, { fetch: fetchImpl, storePath: join(tmpdir(), "magpie-crowllm-cold-" + Date.now() + ".json") })
+  // 不调 loader，直接 models（宿主冷启动顺序）
+  const models = await plugin.provider.models({}, { auth: authConsole() })
+  assert.ok(models["a:free"])
+  assert.equal(models["b-pro"], undefined)
+})
