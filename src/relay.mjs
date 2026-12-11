@@ -144,9 +144,9 @@ async function sseHandshake(res, signal) {
     const errObj = payload?.error && (typeof payload.error === "object" ? !!(payload.error.message || payload.error.code) : typeof payload.error === "string" && !!payload.error.trim())
     const codeBad = payload?.code != null && !SUCCESS_CODES.has(String(payload.code).toLowerCase())
     const envelopeBad = payload?.success === false
-    // 正常帧的形状：OpenAI choices / Gemini candidates / Responses type / delta
-    const hasContent = payload?.choices || payload?.candidates || payload?.delta || (typeof payload?.type === "string" && payload.type !== "error")
-    if ((errObj || codeBad || envelopeBad) && !hasContent) {
+    // 明确的错误信号一律先归一：不允许「恰好带了个空 choices/type 字段」的错误帧
+    // 混成正常首帧被透传成 200（A1/A9 铁律：错误绝不吞成 200 正文）。
+    if (errObj || codeBad || envelopeBad) {
       const e = asApiError(200, payload)
       if (!(e.status >= 400)) e.status = 502
       return { error: e }
@@ -164,6 +164,9 @@ async function sseHandshake(res, signal) {
       if (done) return { reader, chunks, carry, closed: true, decoder }
       chunks.push(value)
       carry += decoder.decode(value, { stream: true })
+      // 护栏必须在任何 continue 之前：否则上游一直发「无换行的超长单行」时
+      // carry 无限膨胀（旧版护栏在循环末尾、被 !includes("\n") 的 continue 绕过）。
+      if (carry.length > 1 << 20) throw transportError(new Error("upstream SSE never terminated an event"))
       if (!carry.includes("\n")) continue
       // SSE 事件以空行分界，一个事件可含多条 data: 行，规范要求拼接后再解析。
       // 逐行独立 parse 会把被拆行的错误信封当正文透传成 200（F3 实测：
@@ -182,8 +185,7 @@ async function sseHandshake(res, signal) {
         const out = settle(judgeData(line.slice(5).replace(/^ /, "")))
         if (out) return out
       }
-      // 上游一直不补事件边界 → 视为坏流，别让 carry 无限膨胀
-      if (carry.length > 1 << 20) throw transportError(new Error("upstream SSE never terminated an event"))
+      // 护栏已在循环顶部（任何 continue 之前），此处不再重复
     }
   } catch (error) {
     reader.cancel().catch(() => {})

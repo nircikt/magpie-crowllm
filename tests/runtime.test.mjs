@@ -2177,3 +2177,67 @@ test("errors：401 + 欠费文案（无认证词）归 429 noRetry，不是会�
   assert.equal(plain.status, 401)
   assert.equal(plain.kept, true)
 })
+
+test("session：候选环淘汰 200 信封 AUTH_UNAUTHORIZED，不认 HTTP status（0.3.9）", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "crowllm-ringenv-"))
+  const credPath = join(dir, "s.json")
+  const cred = "refreshEnvCookie0001"
+  const exp = Math.floor(Date.now() / 1000) + 900
+  const ok = () => json({ data: { access_token: jwtOf(exp), access_expires_at: exp } }, 200,
+    { "set-cookie": "new_api_refresh=rotatedEnv00000001; Path=/" })
+  saveRefresh(cred, "deadEnvCookie0000001", credPath)
+  const tried = []
+  const s = createConsoleSession({ credential: cred, credPath, fetchImpl: (u, init) => {
+    const c = String(init.headers.cookie).replace("new_api_refresh=", ""); tried.push(c)
+    if (c === "deadEnvCookie0000001") return json({ success: false, code: "AUTH_UNAUTHORIZED", message: "expired" }, 200)
+    return ok()
+  } })
+  const tok = await s.accessToken()
+  assert.ok(tok)
+  assert.ok(tried.includes(cred) || tried.includes("rotatedEnv00000001"),
+    `200 信封 AUTH_UNAUTHORIZED 必须触发候选淘汰，实测 ${JSON.stringify(tried)}`)
+  rmSync(dir, { recursive: true, force: true })
+})
+
+test("relay：错误信封带空 choices/delta/candidates 仍按真实码归一（0.3.9）", async () => {
+  for (const payload of [
+    '{"choices":[],"error":{"code":401,"message":"bad key"}}',
+    '{"error":{"code":401,"message":"bad"},"delta":{}}',
+    '{"error":{"code":401,"message":"bad"},"candidates":[]}',
+  ]) {
+    const relay = createRelay({
+      fetchImpl: async () => sse([`data: ${payload}\n\n`]),
+      getAuth: async () => ({}), tokenOf: () => "sk-test",
+    })
+    const res = await relay("https://crowllm.com/v1/chat/completions", { method: "POST", body: '{"stream":true}' })
+    assert.equal(res.status, 401, `${payload} 被吞成 ${res.status}`)
+  }
+})
+
+test("relay：无换行的超长单行 SSE 不能让 carry 无限膨胀（0.3.9 护栏顺序）", async () => {
+  let chunks = 0
+  const body = new ReadableStream({
+    async pull(c) { chunks++; c.enqueue(new TextEncoder().encode("x".repeat(256 * 1024))) },
+  })
+  const res0 = new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } })
+  const relay = createRelay({
+    fetchImpl: async () => res0, getAuth: async () => ({}), tokenOf: () => "sk-test",
+  })
+  const t0 = Date.now()
+  const res = await relay("https://crowllm.com/v1/chat/completions", { method: "POST", body: '{"stream":true}' })
+  assert.ok(res.status >= 500 && res.status < 600, `坏流应归一成 5xx，实测 ${res.status}`)
+  assert.ok(chunks <= 8, `护栏应在前 8 块内落定，实测 ${chunks} 块 / ${Date.now() - t0}ms`)
+})
+
+test("usage：账单读取被取消后不许毒化 5s 失败节流（0.3.9）", async () => {
+  const { createUsageReader } = await import("../src/usage.mjs")
+  let calls = 0
+  const reader = createUsageReader({ consoleClient: {},
+    fetchImpl: async () => { calls++; return json({ hard_limit_usd: 5 }) } })
+  const auth = { key: "sk-" + "b".repeat(40) }
+  const ac = new AbortController(); ac.abort()
+  await reader.read(async () => auth, "crowllm", { signal: ac.signal })
+  const out = await reader.read(async () => auth, "crowllm", {})
+  assert.ok(out.windows.some(w => w.balance === 5), `取消不该让下次读失败，实测 ${JSON.stringify(out)}`)
+  assert.equal(calls, 1, "下次正常读必须真的打上游")
+})

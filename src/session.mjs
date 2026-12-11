@@ -134,6 +134,11 @@ export function createConsoleSession({
     }
     const data = payload?.data ?? payload ?? {}
     const token = String(data.access_token ?? data.accessToken ?? "")
+    // 站点 /api/* 会用 200 + {success:false, code:"AUTH_UNAUTHORIZED"} 说认证失败（console.mjs 同款）。
+    // 这里若不归一，mint() 的候选淘汰（认 unauthorized getter）就漏掉这枚死 Cookie，活链永不尝试。
+    if (!token && payload?.success === false && /AUTH_UNAUTHORIZED/i.test(String(payload?.code ?? ""))) {
+      throw new ConsoleError(401, payload?.message || "CrowLLM 刷新会话认证失败", { code: "AUTH_UNAUTHORIZED", body: payload })
+    }
     if (!token) throw new ConsoleError(0, "CrowLLM 刷新会话没有返回 access_token")
     // stamp 只作候选环内的排序提示，不参与任何「谁更新」的拒绝判断（见 credstore.saveRefresh）
     const mintedAt = now()
@@ -182,7 +187,9 @@ export function createConsoleSession({
         return await mintOnce(candidates[i], { signal })
       } catch (error) {
         last = error
-        if (error?.status !== 401) throw error
+        // 归一用 ConsoleError.unauthorized getter：HTTP 401 或 200 信封 AUTH_UNAUTHORIZED
+        // 都要淘汰这枚候选继续试（只看 status 会让 200 信封死值击穿候选环 → 假 401）
+        if (!error?.unauthorized) throw error
         // 401 期间别的进程可能又轮换出新值：补进候选继续试（不重排，只追加）
         for (const c of diskCandidates()) push(c)
       }

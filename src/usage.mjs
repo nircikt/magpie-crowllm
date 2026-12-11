@@ -243,15 +243,22 @@ export function createUsageReader({ fetchImpl = globalThis.fetch, consoleClient,
         billingCache = { at: doneAt, by: who, value: billing, failedAt: 0 }
         return billing
       }
-      // 失败时只保留【本账号】的旧值；把 A 的 value 挂到 B 名下 = 两条路径串账号
-      billingCache = billingCache.by === who
-        ? { ...billingCache, failedAt: doneAt }
-        : { at: 0, by: who, value: null, failedAt: doneAt }
+      // 取消 ≠ 失败：viaBillingApi 把 abort 吞成 null（与 console 路径 catch 同款），
+      // 若照写 failedAt，宿主一次切账号/卸载的取消就会毒化 5s 节流，
+      // 紧接着的正常读被挡住、卡片误报「不可达」（实测 calls=0）。与 console 路径同口径豁免。
+      const cancelled = !!options?.signal?.aborted
+      if (!cancelled) {
+        // 失败时只保留【本账号】的旧值；把 A 的 value 挂到 B 名下 = 两条路径串账号
+        billingCache = billingCache.by === who
+          ? { ...billingCache, failedAt: doneAt }
+          : { at: 0, by: who, value: null, failedAt: doneAt }
+      }
+      const stale = billingCache.by === who ? billingCache.value : null
       return {
-        plan: "",
+        plan: stale?.plan ?? "",
         user: whoOf(auth),
-        windows: [],
-        error: "这个账号只登录了 sk- key（聊天可用）：Crew 领奖与控制台额度需要控制台令牌。一键拿法见插件 docs/console-token.md（书签点一下就出令牌），或在 DevTools 里抄 /api/user/* 请求的 Bearer",
+        windows: stale?.windows ?? [],
+        error: cancelled ? "CrowLLM 额度读取已取消" : "这个账号只登录了 sk- key（聊天可用）：Crew 领奖与控制台额度需要控制台令牌。一键拿法见插件 docs/console-token.md（书签点一下就出令牌），或在 DevTools 里抄 /api/user/* 请求的 Bearer",
         actions: ACTIONS,
       }
   }
