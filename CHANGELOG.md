@@ -1,5 +1,15 @@
 # CHANGELOG
 
+## 0.3.1 — 2026-12-11
+
+- **修 relay 抛异常漏洞（真 bug）**：非流式 body 阶段的失败（宿主取消 / 上游断流 / body 超时）
+  此前会 rethrow —— 违反「loader.fetch 永远返回 Response」铁律，宿主只看到「空响应」。
+  现在整个 body 生命周期都归一成 5xx Response（kept，不连坐账号）。新增 2 条回归测试。
+- 实测记录：`provider test` 的 `anthropic ✗ 404`（free 分组 plan gate，预期）与
+  `codeassist ✗ Invalid URL (POST /v1)`（magpie CLI 对 google-npm 模型的内建探测打到裸 /v1，
+  与插件模型真实调用路径无关；真实调用经 loader → relay 纠正到 /v1beta）。
+- 卡片模型数陈旧问题自愈：rm+add 后 `magpie providers` 显示 24 of 97（此前 148），无需重启。
+
 ## 0.3.0 — 2026-12-11
 
 上一轮审计遗留问题的集中清偿：协议线、工具契约、多账号、并发、观测端点。

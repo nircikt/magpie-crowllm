@@ -736,3 +736,33 @@ test("tools：返回普通对象（不是 JSON 字符串）；account 参数选�
   assert.deepEqual(miss.accounts, ["crowllm#alice", "crowllm#bob"])
   assert.ok(st.modelsByGroup.free >= 20 && st.modelsByGroup.pro >= 90, "分组模型数来自静态表")
 })
+
+test("relay：非流式 body 挂死 + 宿主取消 → 返回 5xx Response 而不是抛异常（铁律「绝不抛」覆盖 body 阶段）", async () => {
+  const { createRelay } = await import("../src/relay.mjs")
+  const relay = createRelay({
+    fetchImpl: async () => new Response(new ReadableStream({ start() { /* 永不产出 */ } }), {
+      status: 200, headers: { "content-type": "application/json" },
+    }),
+    getAuth: async () => ({}), tokenOf: () => "sk-test",
+  })
+  const ctrl = new AbortController()
+  const pending = relay("https://crowllm.com/v1/chat/completions", { method: "POST", body: "{}", signal: ctrl.signal })
+  setTimeout(() => ctrl.abort(new Error("host cancelled")), 30)
+  const res = await pending   // 0.3.0 之前这里直接 reject
+  assert.ok(res instanceof Response)
+  assert.ok(res.status >= 500)
+  assert.equal(res.headers.get("x-magpie-sign-in"), "kept", "取消/断流不能连坐账号")
+})
+
+test("relay：非流式 body 中途断流 → 返回 5xx Response 而不是抛异常", async () => {
+  const { createRelay } = await import("../src/relay.mjs")
+  const relay = createRelay({
+    fetchImpl: async () => new Response(new ReadableStream({
+      start(c) { c.enqueue(new TextEncoder().encode("{\"par")); c.error(new Error("upstream reset")) },
+    }), { status: 200, headers: { "content-type": "application/json" } }),
+    getAuth: async () => ({}), tokenOf: () => "sk-test",
+  })
+  const res = await relay("https://crowllm.com/v1/chat/completions", { method: "POST", body: "{}" })
+  assert.ok(res instanceof Response)
+  assert.ok(res.status >= 500)
+})

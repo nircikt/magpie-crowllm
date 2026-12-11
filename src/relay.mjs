@@ -300,10 +300,16 @@ export function createRelay({ fetchImpl, getAuth, tokenOf, getHeaders = () => ({
       return sseFromPayload(text, res)
     }
 
-    const bounded = await withBodyTimeout(res, init?.signal).catch((error) => {
-      throw error?.status ? error : transportError(error)
-    })
-    const out = await sniffBusinessError(bounded)
-    return out instanceof Response ? out : errorResponseOf(out)
+    // body 阶段的失败（超时/宿主取消/上游断流）也必须是 Response —— 铁律「绝不抛」
+    // 覆盖整个 body 生命周期，不只是拿 headers 那一下。0.3.0 之前这里 rethrow，
+    // 宿主只会看到「空响应」而不是可处置的 5xx。
+    let bounded
+    try {
+      bounded = await withBodyTimeout(res, init?.signal)
+      const out = await sniffBusinessError(bounded)
+      return out instanceof Response ? out : errorResponseOf(out)
+    } catch (error) {
+      return errorResponseOf(error?.status ? error : transportError(error))
+    }
   }
 }
