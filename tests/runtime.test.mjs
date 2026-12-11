@@ -5,7 +5,7 @@ import { CrowLLMPlugin } from "../index.mjs"
 import { createRelay } from "../src/relay.mjs"
 import { tmpdir } from "node:os"
 import { basename, dirname, join } from "node:path"
-import { mkdirSync, readFileSync, readdirSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs"
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs"
 
 import { accountRecord } from "../src/auth.mjs"
 import { createConsoleSession, isRefreshCookieValue } from "../src/session.mjs"
@@ -1826,5 +1826,131 @@ test("cleanup：扫掉本运行遗留的 crowllm-* 临时夹具（防累积泄�
     if (!f.startsWith("crowllm-")) continue
     try { rmSync(join(tmpdir(), f), { recursive: true, force: true }); n++ } catch { /* 占用中跳过 */ }
   }
-  assert.ok(n >= 0)
+  const left = readdirSync(tmpdir()).filter((f) => f.startsWith("crowllm-")).length
+  assert.equal(left, 0, `清理后不应残留 crowllm-* 夹具（剩 ${left}）`)
+})
+
+test("errors：Gemini 数组信封解首元素 + Google 认证文案归 401（防御性，站点实证 OpenAI 形状）", async () => {
+  const { asApiError } = await import("../src/errors.mjs")
+  const arr = asApiError(400, [{ error: { code: 400, message: "API key not valid. Please pass a valid API key.", status: "INVALID_ARGUMENT" } }])
+  assert.equal(arr.status, 401, "数组里的认证文案不许被吞成裸 400")
+  assert.equal(arr.code, "session_expired")
+  const unauth = asApiError(401, { error: { status: "UNAUTHENTICATED", message: "Request had invalid authentication credentials." } })
+  assert.equal(unauth.status, 401)
+  assert.equal(unauth.code, "session_expired")
+})
+
+test("checkin：deadline 落在 soft 步（spin）→ partial+timed_out（不许吞成 done 丢剩余转数）", async () => {
+  const { createCrewRunner } = await import("../src/checkin.mjs")
+  const runner = createCrewRunner({ consoleClient: {
+    crewStatus: async () => ({ active: true }),
+    crewWheel: async () => ({ bank: { small: { earned: 5, spent: 0 }, daily: { available: false } } }),
+    crewSpin: () => new Promise(() => {}),
+  } })
+  const r = await runner.run({ token: "x", deadlineMs: 150, maxSpins: 10 })
+  assert.equal(r.outcome, "partial")
+  assert.equal(r.timed_out, true)
+  assert.ok(r.left > 0, "剩余转数须保留供两段式继续")
+})
+
+test("checkin：deadline 落在 daily soft 步 → partial（未领 daily 不静默丢失）", async () => {
+  const { createCrewRunner } = await import("../src/checkin.mjs")
+  const runner = createCrewRunner({ consoleClient: {
+    crewStatus: async () => ({ active: true }),
+    crewWheel: async () => ({ bank: { small: { earned: 0, spent: 0 }, daily: { available: true } } }),
+    crewDaily: () => new Promise(() => {}),
+  } })
+  const r = await runner.run({ token: "x", deadlineMs: 150 })
+  assert.equal(r.timed_out, true)
+  assert.equal(r.outcome, "partial")
+})
+
+test("checkin：runner.run maxSpins 内部钳制 ≤10（直调传 100 不转 100 次）", async () => {
+  const { createCrewRunner } = await import("../src/checkin.mjs")
+  let spent = 0
+  const runner = createCrewRunner({ consoleClient: {
+    crewStatus: async () => ({ active: true }),
+    crewWheel: async () => ({ bank: { small: { earned: 50, spent: 0 }, daily: { available: false } } }),
+    crewSpin: async () => { spent++; return { spin: { id: spent, kind: "pass" }, bank: { small: { earned: 50, spent } } } },
+  } })
+  const r = await runner.run({ token: "x", maxSpins: 100, deadlineMs: 5000 })
+  assert.ok(r.spins <= 10, `转了 ${r.spins} 次，应 ≤10`)
+})
+
+test("usage：self 缺 quota（data:{}）按未知，绝不判钱包耗尽 used:100", async () => {
+  const { createUsageReader } = await import("../src/usage.mjs")
+  const reader = createUsageReader({ consoleClient: { self: async () => ({}), subscriptionSelf: async () => ({ subscriptions: [] }) }, fetchImpl: async () => json({}) })
+  const out = await reader.read(async () => ({ key: liveToken() }), "crowllm")
+  const w = out.windows.find((x) => x.name === "钱包")
+  assert.ok(!w || w.used !== 100, "缺 quota 不许判耗尽")
+})
+
+test("tools：self 缺 quota → quota ok:false / status consoleError，不谎报余额 0；apiKey 对 JWT 账号为 null", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "crowllm-q-"))
+  const store = join(dir, "auth.json")
+  writeFileSync(store, JSON.stringify({ "crowllm#tester": accountRecord({ key: liveToken(), consoleToken: liveToken(), user: { id: 7, username: "tester" } }) }))
+  const fetchImpl = async (url) => {
+    const u = String(url)
+    if (u.endsWith("/api/user/self")) return json({ success: true, data: {} })
+    if (u.endsWith("/api/subscription/self")) return json({ success: true, data: { subscriptions: [] } })
+    return json({ success: true, data: {} })
+  }
+  const plugin = await CrowLLMPlugin({}, { fetch: fetchImpl, storePath: store })
+  const q = await plugin.tool.quota.execute({}, {})
+  assert.equal(q.ok, false, "缺 quota 不许 ok:true walletUsd:0")
+  const st = await plugin.tool.status.execute({}, {})
+  assert.ok(st.consoleError, "status 须报 consoleError 而非 walletUsd:0")
+  assert.equal(st.walletUsd, undefined)
+  assert.equal(st.apiKey, null, "JWT 账号 apiKey 须 null（不是 sk-）")
+  assert.equal(st.hasConsoleToken, true)
+  rmSync(dir, { recursive: true, force: true })
+})
+
+test("tools：crew_status 顶层 resetsAt 从 bank 同步（此前恒 null 死字段）", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "crowllm-cs-"))
+  const store = join(dir, "auth.json")
+  writeFileSync(store, JSON.stringify({ "crowllm#tester": accountRecord({ key: "sk-test", consoleToken: liveToken(), user: { id: 7, username: "tester" } }) }))
+  const fetchImpl = async (url) => {
+    const u = String(url)
+    if (u.endsWith("/api/crew/status")) return json({ success: true, data: { active: true, platforms: [] } })
+    if (u.endsWith("/api/crew/wheel")) return json({ success: true, data: { bank: { small: { earned: 0, spent: 0 }, daily: { available: true, resets_at: 1_800_000_000 }, tasks: [] } } })
+    return json({ success: true, data: {} })
+  }
+  const plugin = await CrowLLMPlugin({}, { fetch: fetchImpl, storePath: store })
+  const cs = await plugin.tool.crew_status.execute({}, {})
+  assert.equal(cs.resetsAt, 1_800_000_000)
+  rmSync(dir, { recursive: true, force: true })
+})
+
+test("tools：key 名按码点切（emoji 不产生孤立代理项）", async () => {
+  const { createTools } = await import("../src/tools.mjs")
+  const dir = mkdtempSync(join(tmpdir(), "crowllm-key-"))
+  const store = join(dir, "auth.json")
+  writeFileSync(store, JSON.stringify({ "crowllm#tester": accountRecord({ key: "sk-test", consoleToken: liveToken(), user: { id: 7, username: "tester" } }) }))
+  let captured = null
+  const tools = createTools({ consoleClient: { ensureKey: async ({ name }) => { captured = name; return { name, id: 1, created: true, key: "sk-x" } } }, catalog: { meta: () => ({ count: 0, pricingVersion: "" }) }, runner: {}, storePath: store })
+  const emoji = "a".repeat(49) + "😀"
+  await tools.key.execute({ name: emoji }, {})
+  assert.equal(captured, emoji, "49 ASCII + 1 emoji = 50 码点，应完整保留")
+  assert.ok(!/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/.test(captured), "不许孤立代理项")
+  rmSync(dir, { recursive: true, force: true })
+})
+
+test("catalog/provider：completion_ratio=0 保留（输出免费），不被 ||1 吞成与输入同价", async () => {
+  const { createCatalog } = await import("../src/catalog.mjs")
+  const catalog = createCatalog({ fetchImpl: async (url) => String(url).includes("/api/pricing") ? json({ data: [{ model_name: "paid-m", model_ratio: 0.5, completion_ratio: 0, model_price: 1, enable_groups: ["pro"] }], pricing_version: "t", official_pricing: {} }) : json({ data: [] }) })
+  const live = await catalog.read("pro")
+  const m = catalog.entries(live).find((x) => x.id === "paid-m")
+  assert.ok(m.cost, "应有 cost")
+  assert.equal(m.cost.output, 0, "cr=0 输出免费，不许算成与输入同价")
+  assert.ok(m.cost.input > 0)
+})
+
+test("catalog：enable_groups 空的行在指定分组时隐藏（无分组=任何组调不动）", async () => {
+  const { createCatalog } = await import("../src/catalog.mjs")
+  const catalog = createCatalog({ fetchImpl: async (url) => String(url).includes("/api/pricing") ? json({ data: [{ model_name: "no-groups", model_ratio: 0, model_price: 0, enable_groups: [] }, { model_name: "free-m", model_ratio: 0, model_price: 0, enable_groups: ["free"] }], pricing_version: "t", official_pricing: {} }) : json({ data: [] }) })
+  const live = await catalog.read("free")
+  const ids = catalog.entries(live).map((x) => x.id)
+  assert.ok(!ids.includes("no-groups"), "空 groups 行不许出现在 free 目录")
+  assert.ok(ids.includes("free-m"))
 })

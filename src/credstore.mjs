@@ -68,19 +68,24 @@ function withLock(path, fn) {
     try { writeFileSync(lock, token, { flag: "wx" }); return true }
     catch { return false }
   }
-  const isStale = () => {
+  // 返回「判定为陈旧时读到的原文」，非陈旧/读不到返回 null：抢锁 unlink 前据此比对，
+  // 避免删掉别的进程刚写入的新锁（isStale 与 unlink 之间被抢的双持锁竞态）
+  const staleRaw = () => {
     try {
-      const [pid, ts] = readFileSync(lock, "utf8").trim().split(/\s+/).map(Number)
+      const raw = readFileSync(lock, "utf8")
+      const [pid, ts] = raw.trim().split(/\s+/).map(Number)
       let alive = false
       try { process.kill(pid, 0); alive = true } catch { alive = false }
-      return Date.now() - (ts || 0) > 10_000 || !alive
-    } catch { return true }
+      return Date.now() - (ts || 0) > 10_000 || !alive ? raw : null
+    } catch { return null }
   }
   let acquired = tryAcquire()
   if (!acquired) {
     const deadline = Date.now() + LOCK_WAIT_MS
     while (Date.now() < deadline) {
-      if (isStale()) { try { unlinkSync(lock) } catch { /* 别人可能刚抢走 */ } }
+      const raw = staleRaw()
+      // 只删【判定陈旧时那一份】：重读比对一致才 unlink，别人刚抢走的新锁（内容不同）不删
+      if (raw !== null) { try { if (readFileSync(lock, "utf8") === raw) unlinkSync(lock) } catch { /* 别人可能刚抢走 */ } }
       if (tryAcquire()) { acquired = true; break }
       sleepSync(LOCK_POLL_MS)
     }

@@ -116,7 +116,7 @@ export function createTools({ consoleClient, catalog, runner, storePath = DEFAUL
           site: "https://crowllm.com",
           account: acc.accountKey,
           who: whoOf(acc.auth),
-          apiKey: maskKey(acc.key),
+          apiKey: /^sk-/.test(acc.key ?? "") ? maskKey(acc.key) : null,   // 控制台令牌账号的 key 是 JWT/Cookie，不是 sk-，别误导
           hasConsoleToken: Boolean(acc.consoleToken),
           group: acc.auth?.metadata?.user?.group ?? "",
           models: meta.count,
@@ -126,9 +126,14 @@ export function createTools({ consoleClient, catalog, runner, storePath = DEFAUL
         if (acc.consoleToken) {
           try {
             const self = await consoleClient.self({ token: acc.consoleToken, signal: ctx.abort })
-            out.walletUsd = Math.round(usd(self?.quota) * 100) / 100
-            out.giftUsd = Math.round(usd(self?.earned_quota) * 100) / 100
-            out.group = self?.group ?? out.group
+            // 缺 quota（data:null/{}）按未知：不造 0（与 usage「未知≠耗尽」同口径）
+            if (self?.quota == null || !Number.isFinite(Number(self.quota))) {
+              out.consoleError = "CrowLLM 控制台返回了空的额度数据（缺 quota），余额按未知处理"
+            } else {
+              out.walletUsd = Math.round(usd(self.quota) * 100) / 100
+              out.giftUsd = Math.round(usd(self?.earned_quota) * 100) / 100
+              out.group = self?.group ?? out.group
+            }
           } catch (error) {
             out.consoleError = String(error?.message ?? error)
           }
@@ -144,7 +149,7 @@ export function createTools({ consoleClient, catalog, runner, storePath = DEFAUL
     },
 
     free_models: {
-      description: "列出 CrowLLM 的免费货架（价格 0 且在 free 分组），含上下文长度、协议与是否支持工具调用；include_paid=true 时附上前 N 个付费模型。",
+      description: "列出 CrowLLM 的免费货架（model_ratio=0 且 model_price=0 且在 free 分组），含上下文长度、协议与是否支持工具调用；include_paid=true 时附上前 N 个付费模型。注意：个别带 :free 后缀的模型站点按次收费（model_price>0，如 glm-4.7-flash:free 实测 $0.02/次），不算免费、不在此列。",
       args: {
         type: "object",
         properties: {
@@ -211,6 +216,7 @@ export function createTools({ consoleClient, catalog, runner, storePath = DEFAUL
             resetsAt: bank?.daily?.resets_at ?? null,
           }
           out.tasks = (bank?.tasks ?? []).map((t) => t?.key ?? t)
+          out.resetsAt = out.bank.resetsAt   // 顶层 resetsAt 此前恒 null（死字段）：从 bank 同步
           out.clicks = wheel?.clicks ?? 0
           out.collected = wheel?.collected ?? 0
           out.thresholds = wheel?.thresholds ?? []
@@ -268,7 +274,13 @@ export function createTools({ consoleClient, catalog, runner, storePath = DEFAUL
             consoleClient.self({ token: acc.consoleToken, signal: ctx.abort }),
             consoleClient.subscriptionSelf({ token: acc.consoleToken, signal: ctx.abort }).catch(() => null),
           ])
-          out.walletUsd = Math.round(usd(self?.quota) * 100) / 100
+          // 缺 quota（data:null/{}）按失败：不谎报 ok:true walletUsd:0（与 usage「未知≠耗尽」同口径）
+          if (self?.quota == null || !Number.isFinite(Number(self.quota))) {
+            out.ok = false
+            out.error = "CrowLLM 控制台返回了空的额度数据（缺 quota），余额按未知处理"
+            return out
+          }
+          out.walletUsd = Math.round(usd(self.quota) * 100) / 100
           out.giftUsd = Math.round(usd(self?.earned_quota) * 100) / 100
           out.group = self?.group ?? ""
           out.subscriptions = (Array.isArray(subs?.subscriptions) ? subs.subscriptions : [])
@@ -338,7 +350,7 @@ export function createTools({ consoleClient, catalog, runner, storePath = DEFAUL
     },
 
     key: {
-      description: "取 CrowLLM 的 sk- API key：优先复用名为 magpie 的有效 key，没有就新建一条（unlimited_quota）。默认打码显示，reveal=true 才给明文。需要控制台令牌。",
+      description: "取 CrowLLM 的 sk- API key：优先复用名为 magpie 的有效 key；没有同名时复用其它可用 key，都没有才新建一条（unlimited_quota）。默认打码显示，reveal=true 才给明文。需要控制台令牌。",
       args: {
         type: "object",
         properties: {
@@ -352,7 +364,7 @@ export function createTools({ consoleClient, catalog, runner, storePath = DEFAUL
         const { acc, accounts } = account(args?.account)
         if (!acc) return noAccount(args?.account, accounts)
         if (!acc.consoleToken) return { ok: false, error: NO_CONSOLE }
-        const name = String(args?.name ?? "magpie").trim().slice(0, 50) || "magpie"   // 空名会建出无名 key
+        const name = [...String(args?.name ?? "magpie").trim()].slice(0, 50).join("") || "magpie"   // 码点切（不是 UTF-16 码元，避免孤立代理项）；空名会建出无名 key
         try {
           const got = await consoleClient.ensureKey({ token: acc.consoleToken, signal: ctx.abort, name })
           return {

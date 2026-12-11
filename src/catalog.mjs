@@ -21,6 +21,8 @@ function rowFromPricing(entry, facts) {
   const groups = entry.enable_groups ?? []
   const ratio = Number(entry.model_ratio ?? 0) || 0
   const price = Number(entry.model_price ?? 0) || 0
+  // completion_ratio=0 是合法值（输出免费）：|| 1 会把 0 吞成 1 算错输出价（与 max_spins ||10 同类）
+  const cr = Number(entry.completion_ratio)
   const free = ratio === 0 && price === 0 && (groups.includes("free") || String(entry.model_name).endsWith(":free"))
   const f = facts && typeof facts === "object" ? facts : {}
   const input = Array.isArray(f.input_modalities) && f.input_modalities.length
@@ -32,7 +34,7 @@ function rowFromPricing(entry, facts) {
     vendor: entry.vendor_name ?? base.vendor ?? "",
     free,
     ratio,
-    completionRatio: Number(entry.completion_ratio ?? 1) || 1,
+    completionRatio: Number.isFinite(cr) && cr >= 0 ? cr : 1,
     price,
     groups,
     // 协议跟着站点 live 数据走：静态表漂移/新模型不该恒落 openai 默认（claude/gemini 原生线丢失）
@@ -100,7 +102,8 @@ export function createCatalog({ fetchImpl = globalThis.fetch, base = "https://cr
       let skipped = 0
       for (const entry of rows) {
         const groups = entry.enable_groups ?? []
-        if (group && groups.length && !groups.includes(group)) { skipped += 1; continue }
+        // 指定分组时，enable_groups 不含该组（含空数组=任何组都调不动）的行一律隐藏，别让 free 账号看到 pro-only/无分组模型
+        if (group && !groups.includes(group)) { skipped += 1; continue }
         const row = rowFromPricing(entry, official[entry.model_name]?.facts)
         out[row.id] = modelEntry(row, { dynamic: true })
       }

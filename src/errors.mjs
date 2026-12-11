@@ -51,7 +51,7 @@ const CAPACITY = /no available channel|无可用渠道|overloaded|system busy|la
 // 不该按 404 搁置模型（多账号时别的账号能用）。
 const PLAN_GATE = /not available for (?:this|your) (?:group|plan)|requires (?:a )?(?:pro|premium|paid) (?:plan|group|subscription)|upgrade your plan/i
 // 真正的账号级认证失败 —— 必须精确，且通常来自鉴权检查
-const AUTH_FAIL = /api key is not valid|invalid[_ ]?api[_ ]?key|invalid_token|invalid_grant|AUTH_UNAUTHORIZED|token已失效|登录已过期|sign in again/i
+const AUTH_FAIL = /api key (?:is )?not valid|invalid[_ ]?api[_ ]?key|invalid_token|invalid_grant|AUTH_UNAUTHORIZED|API_KEY_INVALID|UNAUTHENTICATED|token已失效|登录已过期|sign in again/i
 // 欠费/额度 —— 转 429 让宿主换号（文案命中 credit 类词）
 const CREDIT = /insufficient_(?:balance|credit|quota|funds)|quota_exceeded|quota is exhausted|exceeded your current quota|billing_hard_limit|balance_(?:exhausted|depleted|low|insufficient)|model_requires_credits|arrearage|积分不足|欠费|余额不足|额度不足/i
 
@@ -65,9 +65,11 @@ export function asApiError(status, payload) {
     }
     return ""
   }
+  // Gemini 原生线错误体可能是数组 [{error:{…}}]（Google 形状）：解首元素，否则 code/msg 全空被吞成裸状态码
+  const root = Array.isArray(payload) ? (payload[0] ?? {}) : payload
   // error.type 也是业务码（OpenAI 的 insufficient_quota 就放在 type 里）
-  const code = pick(payload?.code, payload?.error?.code, payload?.error_code, payload?.error?.type)
-  const msg = pick(payload?.message, payload?.error?.message, payload?.error_msg, typeof payload?.error === "string" ? payload.error : "")
+  const code = pick(root?.code, root?.error?.code, root?.error_code, root?.error?.type)
+  const msg = pick(root?.message, root?.error?.message, root?.error_msg, typeof root?.error === "string" ? root.error : "")
   // HTTP 2xx 但信封带数字 4xx/5xx 码（Gemini 错误帧 / new-api 200 信封）：
   // 用信封码当状态提示，否则限流/认证语义被吞成 502（宿主当普通抖动重试）
   const numeric = Number(code)

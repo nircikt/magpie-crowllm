@@ -35,7 +35,9 @@ function costOf(row) {
   if (row.free) return { input: 0, output: 0 }
   if (!(row.ratio > 0)) return undefined
   const input = Math.round(row.ratio * RATIO_TO_USD * 1000) / 1000
-  const output = Math.round(row.ratio * RATIO_TO_USD * (row.completionRatio || 1) * 1000) / 1000
+  // completionRatio=0 是合法值（输出免费）：|| 1 会吞 0 把输出价算成与输入相同
+  const cr = Number.isFinite(row.completionRatio) && row.completionRatio >= 0 ? row.completionRatio : 1
+  const output = Math.round(row.ratio * RATIO_TO_USD * cr * 1000) / 1000
   return { input, output }
 }
 

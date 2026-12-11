@@ -37,6 +37,8 @@ export function createCrewRunner({ consoleClient, log = () => {} } = {}) {
   // deadlineMs：宿主工具 55s 硬限；每跳 console 20s，10 转最坏 200s+。
   // 内部 40s 截止：到点返回 timed_out + 已完成部分，调用方再��一次继续（两段式）。
   async function run({ token, signal, maxSpins = MAX_SPINS, status: preStatus = null, deadlineMs = 40_000 } = {}) {
+    // 内部钳制：tools 已钳 1-10，但 _internal.runner 直调（测试/未来调用方）传 100 会转 100 次
+    maxSpins = Math.floor(Math.min(MAX_SPINS, Math.max(0, Number(maxSpins) || MAX_SPINS)))
     const stopAt = Date.now() + deadlineMs
     const detail = []
     let credit = 0
@@ -82,10 +84,12 @@ export function createCrewRunner({ consoleClient, log = () => {} } = {}) {
         throw error
       }
     }
-    // 非致命步：失败记录后继续下一步（转帖挂了不能把已领的转数漏转）；401 是个例外
+    // 非致命步：失败记录后继续下一步（转帖挂了��能把已领的转数漏转）；401 与 deadline 是例外。
+    // deadline 必须重抛：吞成 null 会让消费点 break 走到最终 return（done/claimed 无 timed_out），
+    // 宿主当天不重试 → 剩余转数/未领 daily 静默丢失（外层 catch 把 __deadline 转 partial）。
     const soft = async (name, fn) => {
       try { return await step(name, fn) }
-      catch (error) { if (error?.status === 401) throw error; return null }
+      catch (error) { if (error?.status === 401 || error?.__deadline) throw error; return null }
     }
 
     try {
@@ -154,10 +158,12 @@ export function createCrewRunner({ consoleClient, log = () => {} } = {}) {
     }
 
     // 4) 把已入账的次数转掉
+    let spinAttempted = false
     for (let i = 0; i < maxSpins; i++) {
       const left = Number(bank?.small?.earned ?? 0) - Number(bank?.small?.spent ?? 0)
       if (!(left > 0)) break
       if (timeUp()) return partial()
+      spinAttempted = true
       const r = await soft("spin", () => consoleClient.crewSpin("small", callOpts()))
       if (!r) break
       const spin = r?.spin
@@ -167,7 +173,8 @@ export function createCrewRunner({ consoleClient, log = () => {} } = {}) {
       if (spin.kind === "credit") credit += Number(spin.quota ?? 0)
       if (r?.bank) bank = r.bank
     }
-    if (spins === 0) detail.push({ step: "spin", ok: true, skipped: "没有可用的转盘次数" })
+    // 只在【从未尝试】spin 时报「没有次数」：尝试过但失败的已有 ok:false 记录，别再补一条矛盾的 skipped
+    if (spins === 0 && !spinAttempted) detail.push({ step: "spin", ok: true, skipped: "没有可用的转盘次数" })
 
     // 5) 关注任务（只能真人做）
     const pendingVisits = (status?.platforms ?? [])

@@ -118,8 +118,9 @@ $/1M 输出 = 上式 × completion_ratio
 ## 5. 未证实 / 没做的事
 
 - `/api/user/auth/refresh` 在没有 refresh cookie 时的行为
-- `/v1/dashboard/billing/subscription` 与 `/usage` 的真实形状（插件按 `hard_limit_usd`/`total_usage`
-  容错解析，失败就退回"需要控制台令牌"提示）
+- `/v1/dashboard/billing/subscription` 实测 200 回 `{hard_limit_usd:…}`（语义=剩余额度，插件当 balance 展示）；
+  `/usage` 实测 200 回 `{total_usage:…}`（插件目前未读取，无法给「已用 X%」）；`credit_grants` 实测 404。
+  sk- only 账号走 subscription 的 hard_limit_usd，失败就退回"需要控制台令牌"提示
 - `bank.big`（大转盘）的准入条件与次数来源
 - `POST /api/crew/claim` 的语义（bundle 里存在，插件未调用）
 - 站点未开放的注册/登录自动化（Turnstile）

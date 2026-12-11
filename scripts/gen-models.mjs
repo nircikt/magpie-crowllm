@@ -72,13 +72,14 @@ for (const id of pricedIds) {
   const f = official[id]?.facts ?? {}
   const ratio = Number(p.model_ratio ?? 0) || 0
   const price = Number(p.model_price ?? 0) || 0
+  const cr = Number(p.completion_ratio)   // 0 是合法值（输出免费），|| 1 会吞 0 算错价
   const groups = Array.isArray(p.enable_groups) ? p.enable_groups : []
   out.push({
     id,
     vendor: p.vendor_name ?? old.vendor ?? "",
     free: ratio === 0 && price === 0 && (groups.includes("free") || id.endsWith(":free")),
     ratio,
-    completionRatio: Number(p.completion_ratio ?? 1) || 1,
+    completionRatio: Number.isFinite(cr) && cr >= 0 ? cr : 1,
     price,
     context: Number(f.context ?? old.context ?? 0) || 0,
     output: Number(f.output ?? old.output ?? 0) || 0,
@@ -101,7 +102,8 @@ const now = new Date().toISOString()
 const body = `// 由 scripts/gen-models.mjs 从 https://crowllm.com/api/pricing（可售清单）+ 站点模型页（事实）生成。
 // 生成时间：${now}   可售模型：${out.length}   免费：${out.filter((r) => r.free).length}
 // 抓取基线：pricing_version=${pricing.pricing_version}
-// 注意：/v1/models 会多列 ${dropped.length} 个没有定价行的 id，真调用会 503 No provider is serving … for your plan，
+// 上代事实表有、本次定价表消失的 id：${dropped.length} 个（调不动，已丢弃，见 DROPPED_IDS）。
+// /v1/models 另会多列几十个没有定价行的 id（真调用 503 No provider is serving … for your plan），
 // 所以 PRICED_IDS 只放定价表里的（别再把它们并进目录）。
 export const GENERATED_AT = ${JSON.stringify(now)}
 export const PRICING_VERSION = ${JSON.stringify(String(pricing.pricing_version ?? ""))}

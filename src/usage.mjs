@@ -45,8 +45,10 @@ export function createUsageReader({ fetchImpl = globalThis.fetch, consoleClient,
       subsP,
     ])
     if (self?.__error) throw self.__error
-    // success:true 但 data:null 是异常空数据：按失败走（回退旧值/报错），绝不判「钱包 0 = 耗尽」
-    if (!self || typeof self !== "object") throw new Error("CrowLLM 控制台返回了空的 self 数据（额度按未知处理）")
+    // success:true 但 data:null / 缺 quota 字段（data:{} 或 {group:"free"}）是异常空数据：
+    // 按失败走（回退旧值/报错），绝不判「钱包 0 = 耗尽」（未知 ≠ 0，误报 used:100 会把账号排到队尾）
+    if (!self || typeof self !== "object" || self.quota == null || !Number.isFinite(Number(self.quota)))
+      throw new Error("CrowLLM 控制台返回了空的 self 数据（缺 quota，额度按未知处理）")
 
     const windows = []
     const wallet = usd(self?.quota)
