@@ -290,3 +290,44 @@ test("tools：free_models 只列免费货架，不带 used=0 的假窗口", asyn
   const paid = JSON.parse(await plugin.tool.free_models.execute({ include_paid: true }, {}))
   assert.ok(Array.isArray(paid.paid))
 })
+
+// ---- 2026-12-11 实测事故回归：登录框里粘进中文 → 所有模型「没有响应」 --------------
+// 事故链：中文句子 32 字符过了「长度 ≥ 12」的校验 → 存成账号 key → 宿主在 loader 没给
+// apiKey 时用原始 key 顶包 → AI-SDK 拼 `Bearer 继续全面自检…` → undici 抛
+// TypeError: Header 'authorization' has invalid value → 用户看到「通过 OpenAI 协议没有响应」。
+
+test("回归：中文 key 不许过登录校验（两种方式都挡）", async () => {
+  const plugin = await CrowLLMPlugin({}, { fetch: async () => json({}) })
+  const junk = "继续全面自检  有bug 的 32 个字符"
+  const [m1, m2] = plugin.auth.methods
+  assert.match(String(m1.validate(junk)), /中文|空格|换行/)
+  assert.match(String(m2.validate(junk)), /中文|空格|换行/)
+  assert.equal(m1.validate("sk-test-0123456789abcdef0123456789abcdef"), undefined)
+})
+
+test("回归：坏 key 存进来后，loader 给的 apiKey 必须是 header 安全的，且报错可读", async () => {
+  const plugin = await CrowLLMPlugin({}, { fetch: async () => json({}) })
+  const junk = accountRecord({ key: "继续全面自检  有bug 的 32 个字符" })
+  const opts = await plugin.auth.loader(async () => junk)
+  assert.match(opts.apiKey, /^[\x21-\x7e]+$/, "apiKey 不能含中文，否则宿主拼 header 就炸")
+  assert.equal("fetch" in opts, true)
+  const res = await opts.fetch("https://crowllm.com/v1/chat/completions", { method: "POST", body: "{}" })
+  assert.equal(res.status, 401)
+  assert.match((await res.json()).error.message, /合法的 API key/)
+})
+
+test("回归：relay 拿到带中文的 token 时自己净化，绝不把非法 header 交给 fetch", async () => {
+  let seen = null
+  const plugin = await CrowLLMPlugin({}, {
+    fetch: async (url, init) => {
+      seen = { auth: new Headers(init?.headers ?? {}).get("authorization") }
+      // 真 undici 遇到非 latin1 header 会在发出前抛这个
+      if (/[^\x21-\x7e]/.test(seen.auth ?? "")) throw new TypeError("Header 'authorization' has invalid value")
+      return json({ choices: [] })
+    },
+  })
+  const opts = await plugin.auth.loader(async () => accountRecord({ key: "中文 key 中文 key 中文 key 中文 key" }))
+  const res = await opts.fetch("https://crowllm.com/v1/chat/completions", { method: "POST", body: "{}" })
+  assert.equal(res.status, 401)
+  assert.equal(seen, null, "带中文的 key 不该走到 fetch")
+})

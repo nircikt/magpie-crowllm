@@ -1,5 +1,19 @@
 # CHANGELOG
 
+## 0.1.1 — 2026-12-11
+
+修 GUI 里「所有模型都没有响应 · Header 'authorization' has invalid value」这个事故。
+
+事故链（实测）：登录框里粘进一句中文（32 字符）→ 旧的「长度 ≥ 12」校验放行 → 存成账号 key →
+宿主在 `loader` 没返回 `apiKey` 时拿原始 key 顶包 → AI-SDK 拼出 `Bearer 继续全面自检…` →
+undici 在发出前抛 `TypeError: Header 'authorization' has invalid value` → 上游根本没被请求到。
+
+- 登录校验收紧：两种方式都拒绝含中文/空格/换行/零宽字符的粘贴，并分别要求 `sk-` 形态或 ASCII 令牌形态
+- `loader` 现在始终返回 header 安全的 `apiKey`（真 key 由 relay 自带），宿主的兜底注入不再生效
+- `relay` 自己净化 token（去 `Bearer` 前缀与一切非 latin1 字符），净化后为空时直接给 401 可读文案，
+  不再把非法 header 交给 fetch
+- 额度卡片：坏 key 不再被说成「只有 sk- key」，改为「账号里的 key 不是合法的 API key：重新登录」
+- 新增 3 条回归测试（共 22 条），覆盖中文 key 的登录校验、loader 输出与 relay 净化
 ## 0.1.0 — 2026-12-11
 
 首个版本。

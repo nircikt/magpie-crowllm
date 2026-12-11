@@ -26,7 +26,8 @@ export function consoleOf(auth) {
 export function isConsoleToken(v) {
   const s = String(v ?? "").trim()
   if (!s || /^sk-/i.test(s)) return false
-  return s.length >= 24 && !/\s/.test(s)
+  if (s.length < 24) return false
+  return !HAS_UNSAFE.test(s)   // 含中文/空白/换行的不是令牌，是粘错了
 }
 
 export function whoOf(auth) {
@@ -76,4 +77,28 @@ export function looksLikeKey(v) {
 export function looksLikeConsoleToken(v) {
   const s = String(v ?? "").trim()
   return s.length >= 24 && !/\s/.test(s)
+}
+
+// ---- header 安全 -------------------------------------------------------------
+// HTTP header 值只能是 latin1：中文、换行、零宽字符都会让 fetch 在发出前就抛
+//   TypeError: Header 'authorization' has invalid value
+// 实测事故（2026-12-11 GUI）：登录框里粘进了一句中文，32 个字符通过了「长度 ≥ 12」的
+// 宽松校验，存成账号 key，于是所有模型都报上面那句错。凡要进 header 的 key 一律先过这里。
+const UNSAFE_HEADER = /[^\x21-\x7e]/g
+const HAS_UNSAFE = /[^\x21-\x7e]/   // 不带 g，避免 lastIndex 抖动
+
+export function headerSafe(v) {
+  return String(v ?? "")
+    .replace(/^\s*bearer\s+/i, "")
+    .replace(UNSAFE_HEADER, "")
+}
+
+// 反代真正用的 key：去掉 Bearer 前缀与一切不可能进 header 的字符
+export function apiKeyOf(auth) {
+  return headerSafe(keyOf(auth))
+}
+
+// 粘错了（中文/换行/零宽字符/空格）——登录时就要挡住的形态
+export function hasUnsafeChars(v) {
+  return HAS_UNSAFE.test(String(v ?? "")) && !/^\s*$/.test(String(v ?? ""))
 }

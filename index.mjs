@@ -10,7 +10,7 @@
 import { createRequire } from "node:module"
 
 import { API_BASE, BASE, ICON, PROVIDER, PROVIDER_NAME, SDK, modelsForConfig, modelsForProvider } from "./src/provider.mjs"
-import { consoleOf, isConsoleToken, keyOf, whoOf } from "./src/auth.mjs"
+import { apiKeyOf, consoleOf, hasUnsafeChars, isConsoleToken, keyOf, looksLikeKey, whoOf } from "./src/auth.mjs"
 import { createCatalog } from "./src/catalog.mjs"
 import { createConsole } from "./src/console.mjs"
 import { createCrewRunner, createCheckinHook, summarize } from "./src/checkin.mjs"
@@ -48,7 +48,7 @@ export const CrowLLMPlugin = async (input = {}, options = {}) => {
   // 「控制台令牌」登录方式把令牌存成账号 key，真正的 sk- key 第一次用到时才换（同进程内缓存）
   const derivedKeys = new Map()
   async function resolveApiKey(auth) {
-    const raw = keyOf(auth)
+    const raw = apiKeyOf(auth)   // 已剔除 Bearer 前缀与不能进 header 的字符
     if (raw && /^sk-/i.test(raw)) return raw
     const token = consoleOf(auth)
     if (!token) return ""
@@ -91,7 +91,11 @@ export const CrowLLMPlugin = async (input = {}, options = {}) => {
           type: "api",
           label: "CrowLLM API key",
           placeholder: "sk-…",
-          validate: (v) => (String(v ?? "").trim().length >= 12 ? undefined : "Key 太短，CrowLLM 的 key 形如 sk-xxxx"),
+          validate: (v) => {
+            const s = String(v ?? "").trim()
+            if (hasUnsafeChars(s)) return "key 里混进了中文/空格/换行：只复制 key 本身（形如 sk-xxxxxxxx），别把说明文字一起粘进来"
+            return looksLikeKey(s) ? undefined : "这不像 CrowLLM 的 key：应当是 sk- 开头的英文数字串"
+          },
           // 没有 authorize：宿主原样存 {type:"api", key}
         },
         {
@@ -101,6 +105,7 @@ export const CrowLLMPlugin = async (input = {}, options = {}) => {
           validate: (v) => {
             const s = String(v ?? "").trim().replace(/^Bearer\s+/i, "")
             if (/^sk-/i.test(s)) return "这是 API key，用上面那个「CrowLLM API key」方式登录"
+            if (hasUnsafeChars(s)) return "令牌里混进了中文/空格/换行：只复制 Bearer 后面那一整串英文数字"
             return isConsoleToken(s) ? undefined : "令牌太短：要复制 Authorization: Bearer 后面的完整值"
           },
           // 令牌存成账号 key；第一次用到时由 resolveApiKey 换出 sk- key（见下）
@@ -109,6 +114,11 @@ export const CrowLLMPlugin = async (input = {}, options = {}) => {
 
       async loader(getAuth) {
         getAuthRef = getAuth
+        // base 里必须带 apiKey：宿主在 loader 没给 apiKey 时会拿「账号里存的原始 key」顶上
+        // （host.js: if (!opts.apiKey && stored?.type === "api") opts.apiKey = stored.key），
+        // 于是 AI-SDK 会先拼一个 `Bearer <原文>` 的 header —— 原文里只要有一个中文，
+        // undici 就在发出前抛 TypeError，上游压根没被碰到，用户只看到「没有响应」。
+        // 这里永远给宿主一个 header 安全的字符串，真正的 key 由 relay 自己带。
         const base = { baseURL: API_BASE, headers: { "user-agent": USER_AGENT } }
         const auth = await getAuth()
         let key = ""
@@ -118,15 +128,16 @@ export const CrowLLMPlugin = async (input = {}, options = {}) => {
           const why = error?.status === 401
             ? "CrowLLM 控制台令牌已过期：重新登录一次（或用 sk- API key 登录）"
             : `CrowLLM 换 key 失败：${error?.message ?? error}`
-          return { ...base, fetch: () => errorResponse(401, "sign_in_required", why) }
+          return { ...base, apiKey: "sign-in-required", fetch: () => errorResponse(401, "sign_in_required", why) }
         }
         if (!key) {
-          return {
-            ...base,
-            fetch: () => errorResponse(401, "sign_in_required", "先登录 CrowLLM：贴 sk- API key，或贴控制台令牌"),
-          }
+          const stored = keyOf(auth)
+          const why = stored
+            ? "账号里的 key 不是一个合法的 API key（含中文/空格/换行？）：重新登录，只复制 key 本身"
+            : "先登录 CrowLLM：贴 sk- API key，或贴控制台令牌"
+          return { ...base, apiKey: "sign-in-required", fetch: () => errorResponse(401, "sign_in_required", why) }
         }
-        return { ...base, fetch: (input, init) => relay(input, init, key) }
+        return { ...base, apiKey: key, fetch: (input, init) => relay(input, init, key) }
       },
       async usage(getAuth, provider, opts = {}) {
         return usageReader.read(getAuth, provider, opts)

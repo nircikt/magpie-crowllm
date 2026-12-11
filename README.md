@@ -106,6 +106,13 @@ magpie plugin add "D:\path\to\magpie-crowllm"
 - 免费标记只给「定价 0 且在 free 分组（或 `:free` 后缀）」的 20 个模型 —— 不把"没定价行"的
   `*_thinking` 变体谎报成免费
 
+### 常见报错
+
+| 现象 | 原因 | 处理 |
+|---|---|---|
+| `没有响应：Header 'authorization' has invalid value` | 0.1.0 的事故：登录框里粘贴的值含中文/空格/换行，被存成了 key（0.1.1 起登录时就会拦住） | 升级到 0.1.1，`magpie plugin logout crowllm` 后重新登录，只复制 key 本身 |
+| `401 · This API key is not valid.` | key 失效或被停用 | 到站点重新生成 key，或用控制台令牌方式登录 |
+| `控制台令牌已过期` | 控制台会话到期（sk- key 仍有效） | 重新贴一次令牌；或只靠 sk- key 用 |
 ## 实测记录（2026-12-11，真机、真上游）
 
 | 项 | 命令 | 结果 |

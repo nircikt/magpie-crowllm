@@ -2,7 +2,7 @@
 //
 // 额度铁律：厂商报了 used 就原样给；厂商没报就省略 used（绝不填 0），改用 balance/display。
 // 单位：/api/status 的 quota_per_unit=500000（1 美元 = 500000 quota，实测）
-import { consoleOf, keyOf, whoOf } from "./auth.mjs"
+import { apiKeyOf, consoleOf, keyOf, whoOf } from "./auth.mjs"
 import { QUOTA_PER_UNIT, API_BASE } from "./provider.mjs"
 
 const TIMEOUT_MS = 15_000
@@ -142,13 +142,23 @@ export function createUsageReader({ fetchImpl = globalThis.fetch, consoleClient,
           return { plan: "", user: whoOf(auth), windows: [], error: String(error?.message ?? error), actions: ACTIONS }
         }
       }
+      // 账号里的 key 本身不成立（粘进中文/换行之类）时别把话说成「只有 sk- key」
+      if (keyOf(auth) && !apiKeyOf(auth)) {
+        return {
+          plan: "",
+          user: whoOf(auth),
+          windows: [],
+          error: "账号里的 key 不是一个合法的 API key（含中文/空格/换行？）：重新登录一次，只复制 key 本身（sk-…）或控制台令牌",
+          actions: ACTIONS,
+        }
+      }
       const billing = await viaBillingApi(auth)
       if (billing) return billing
       return {
         plan: "",
         user: whoOf(auth),
         windows: [],
-        error: "只有 sk- key：额度与签到需要控制台令牌。到 crowllm.com 登录后，在 DevTools 里复制 /api/user/self 的 Bearer token，用「控制台令牌」方式再登录一次",
+        error: "这个账号只登录了 sk- key：额度与签到还需要控制台令牌。到 crowllm.com 登录后，在 DevTools 里复制 /api/user/self 的 Bearer token，用「控制台令牌」方式再登录一次",
         actions: ACTIONS,
       }
     },

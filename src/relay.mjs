@@ -4,6 +4,7 @@
 //   · 所有 /v1/* 需要 sk- key；错误体是 OpenAI 形状 {"error":{"code","message","type"}}
 //   · 200 也可能承载错误信封（网关中间件）；stream:true 请求回 JSON 错误是常态 → 必须按响应分路
 //   · 429 会带 retry-after（实测 60）
+import { headerSafe } from "./auth.mjs"
 import { asApiError, errorResponseOf } from "./errors.mjs"
 
 const TTFB_TIMEOUT_MS = 30_000            // 等 headers 的上限
@@ -123,13 +124,19 @@ export function createRelay({ fetchImpl, getAuth, tokenOf, getHeaders = () => ({
   }
 
   return async function relay(input, init, tokenOverride) {
-    const token = tokenOverride ?? (await tokenOf(await getAuth()))
+    const raw = tokenOverride ?? (await tokenOf(await getAuth()))
+    // 中文/换行/零宽字符进 header 会让 fetch 在发出前抛 TypeError（"Header 'authorization'
+    // has invalid value"），连上游都碰不到，用户只看到「没有响应」。这里先净化，再判断。
+    const token = headerSafe(raw)
     const url = new URL(input)
     const path = url.pathname
 
     if (!token) {
+      const why = raw
+        ? "账号里的 key 不是一个合法的 API key（含中文/空白/换行？），重新登录一次"
+        : "先登录 CrowLLM（API key 或控制台令牌）"
       return new Response(
-        JSON.stringify({ error: { message: "先登录 CrowLLM（API key 或控制台令牌）", type: "api_error", code: "sign_in_required", status: 401 } }),
+        JSON.stringify({ error: { message: why, type: "api_error", code: "sign_in_required", status: 401 } }),
         { status: 401, headers: { "content-type": "application/json" } },
       )
     }
