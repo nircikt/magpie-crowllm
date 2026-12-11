@@ -1628,6 +1628,13 @@ test("errors：200 信封数字码不被吞成 502；空串 message 不遮蔽嵌
   assert.equal(shadow.status, 401, "trim-pick：空串顶层 message 不许遮蔽嵌套认证文案")
 })
 
+test("errors：200 信封 code:429+认证文案 → rateMask 用 st 判为 429 → kept:true（B1 回归）", async () => {
+  const { asApiError } = await import("../src/errors.mjs")
+  const r = asApiError(200, { code: 429, message: "This API key is not valid" })
+  assert.equal(r.status, 401, "应伪装成 401")
+  assert.equal(r.kept, true, "rateMask 必须用 st=429 判，用原始 status=200 会漏判导致有效账号被标退出")
+})
+
 test("auth：控制台令牌带 Bearer 前缀也能用（登录死循环回归）", async () => {
   const { consoleOf } = await import("../src/auth.mjs")
   const jwt = liveToken()

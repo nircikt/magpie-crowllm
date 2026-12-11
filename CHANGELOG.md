@@ -26,7 +26,7 @@
 - tools key name slice UTF-16 码元切 → [...s].slice 码点切
 - tools key description 与实际 ensureKey 逻辑不一致 → 对齐
 - credstore stale-lock unlink 无身份校验 → 重读比对 raw
-- session else 分支 stamp 有条件更新 → 无条件 mintedAt
+- session else 分支 stamp 有条件更新 → 无条件 mintedAt；磁盘采纳守卫 `>` → `>=`（同毫秒新写 cookie 不被拒）
 - gen-models/scripts completion_ratio||1 → 同 catalog 修复
 - docs crowllm-api.md billing/subscription 与 /usage 实测形状漂移修正
 - free_models 描述补充 :free 后缀模型可能按次收费说明

@@ -169,7 +169,9 @@ export function createConsoleSession({
       const entry = latestEntry(raw, credPath)
       const stored = typeof entry?.refresh === "string" ? entry.refresh : ""
       const storedAt = Number(entry?.mintedAt ?? 0) || 0
-      if (stored && stored !== refresh && storedAt > refreshMintedAt) {
+      // >= 而非 >：同毫秒内另一进程新写的 cookie 与本会话 stamp 相等，严格 > 会拒采纳
+      // （cookieV2 确实比首次 mint 落盘的 cookieV1 新，只是时间戳撞在同一毫秒）
+      if (stored && stored !== refresh && storedAt >= refreshMintedAt) {
         refresh = stored
         refreshMintedAt = storedAt
       }
@@ -187,7 +189,7 @@ export function createConsoleSession({
           const entry = latestEntry(raw, credPath)
           const stored = typeof entry?.refresh === "string" ? entry.refresh : ""
           const storedAt = Number(entry?.mintedAt ?? 0) || 0
-          if (stored && stored !== refresh && storedAt > refreshMintedAt && !candidates.includes(stored)) {
+          if (stored && stored !== refresh && storedAt >= refreshMintedAt && !candidates.includes(stored)) {
             refresh = stored
             refreshMintedAt = storedAt
             candidates.splice(candidates.indexOf(candidate) + 1, 0, stored)
