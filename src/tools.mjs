@@ -11,6 +11,7 @@ import { join } from "node:path"
 import { PROVIDER, consoleOf, keyOf, maskKey, whoOf } from "./auth.mjs"
 import { MODEL_ROWS } from "./models.generated.mjs"
 import { money, usd } from "./usage.mjs"
+import { QUOTA_PER_UNIT } from "./provider.mjs"
 
 const DEFAULT_STORE = join(process.env.XDG_CONFIG_HOME || join(homedir(), ".config"), "magpie", "plugin-auth.json")
 
@@ -109,7 +110,7 @@ export function createTools({ consoleClient, catalog, runner, storePath = DEFAUL
         if (!acc) {
           return { signedIn: false, site: "https://crowllm.com", hint: "在 magpie 里登录 CrowLLM：贴 sk- key，或用「刷新 Cookie」方式长期登录", accounts }
         }
-        const meta = catalog.meta()
+        const meta = catalog.meta(acc.auth?.metadata?.user?.group || undefined)   // 别拿别的账号刚读的组
         const out = {
           signedIn: true,
           site: "https://crowllm.com",
@@ -152,7 +153,7 @@ export function createTools({ consoleClient, catalog, runner, storePath = DEFAUL
         additionalProperties: false,
       },
       async execute(args) {
-        const live = await catalog.read()
+        const live = await catalog.read("free")   // 免费货架就是 free 组，与当前账号分组无关
         const rows = catalog.entries(live)
         const brief = (m) => ({
           id: m.id,
@@ -166,7 +167,7 @@ export function createTools({ consoleClient, catalog, runner, storePath = DEFAUL
           ...(m.costPerCallUsd ? { costPerCallUsd: m.costPerCallUsd } : {}),
         })
         const free = rows.filter((m) => m.free).map(brief)
-        const out = { count: free.length, free, source: catalog.meta() }
+        const out = { count: free.length, free, source: catalog.meta("free") }
         if (args?.include_paid === true) {
           out.paid = rows.filter((m) => !m.free).slice(0, 40).map((m) => ({ id: m.id, cost: m.cost ?? null, costEstimated: m.costEstimated === true }))
         }
@@ -235,7 +236,9 @@ export function createTools({ consoleClient, catalog, runner, storePath = DEFAUL
         const { acc, accounts } = account(args?.account)
         if (!acc) return noAccount(args?.account, accounts)
         if (!acc.consoleToken) return { ok: false, error: NO_CONSOLE }
-        const maxSpins = Math.floor(Math.min(10, Math.max(1, Number(args?.max_spins ?? 10) || 10)))   // 小数会多转一轮
+        // || 10 会把 0 吞成 10；NaN 才回落默认，小数 floor（schema minimum:1，宿主不强制时也钳住）
+        const n = Number(args?.max_spins)
+        const maxSpins = Math.floor(Math.min(10, Math.max(1, Number.isFinite(n) ? n : 10)))
         try {
           const result = await runner.run({ token: acc.consoleToken, signal: ctx.abort, maxSpins })
           return { ok: true, ...result, summary: runner.summarize(result, whoOf(acc.auth)) }
@@ -259,7 +262,7 @@ export function createTools({ consoleClient, catalog, runner, storePath = DEFAUL
         const { acc, accounts } = account(args?.account)
         if (!acc) return noAccount(args?.account, accounts)
         if (!acc.consoleToken) return { ok: false, error: NO_CONSOLE }
-        const out = { ok: true, quotaPerUsd: 500_000 }
+        const out = { ok: true, quotaPerUsd: QUOTA_PER_UNIT }
         try {
           const [self, subs] = await Promise.all([
             consoleClient.self({ token: acc.consoleToken, signal: ctx.abort }),
@@ -312,7 +315,7 @@ export function createTools({ consoleClient, catalog, runner, storePath = DEFAUL
       async execute(args, ctx = {}) {
         const model = String(args?.model ?? "").trim()
         if (!model) return { ok: false, error: "要给 model 参数（模型 id）" }
-        const live = await catalog.read()
+        const live = await catalog.read("")   // 不过滤分组：查任意模型的在架状态都要准
         const entry = catalog.entries(live).find((m) => m.id === model)
         const out = { ok: true, model, inCatalog: Boolean(entry), pricing24h: entry?.health ?? null }
         try {
@@ -349,7 +352,7 @@ export function createTools({ consoleClient, catalog, runner, storePath = DEFAUL
         const { acc, accounts } = account(args?.account)
         if (!acc) return noAccount(args?.account, accounts)
         if (!acc.consoleToken) return { ok: false, error: NO_CONSOLE }
-        const name = String(args?.name ?? "magpie").slice(0, 50)
+        const name = String(args?.name ?? "magpie").trim().slice(0, 50) || "magpie"   // 空名会建出无名 key
         try {
           const got = await consoleClient.ensureKey({ token: acc.consoleToken, signal: ctx.abort, name })
           return {

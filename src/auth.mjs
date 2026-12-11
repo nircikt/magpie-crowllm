@@ -19,7 +19,8 @@ export function keyOf(auth) {
 export function consoleOf(auth) {
   const t = auth?.metadata?.consoleToken
   if (typeof t === "string" && t.trim()) return t.trim()
-  const k = keyOf(auth)
+  // 登录校验剥 Bearer 后放行，存储却可能原样带前缀：这里不剥就 consoleOf=""→ loader 401 死循环
+  const k = keyOf(auth).replace(/^\s*bearer\s+/i, "")
   return isConsoleToken(k) ? k : ""
 }
 

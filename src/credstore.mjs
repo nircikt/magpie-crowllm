@@ -38,7 +38,10 @@ export function readCredentials(path = DEFAULT_CRED_PATH) {
 // 文件存在但解析失败 ≠ 空库：直接当 {} 全量重写会抹掉其他账号的活链（P0 实测）。
 function readForWrite(path) {
   let raw
-  try { raw = readFileSync(path, "utf8") } catch { return {} }   // 不存在 → 新库
+  try { raw = readFileSync(path, "utf8") } catch (error) {
+    if (error?.code === "ENOENT") return {}   // 不存在 → 新库
+    return null   // EACCES/EBUSY 等：读不到 ≠ 空库，中止本次写入（全量重写会抹掉别的账号活链）
+  }
   try {
     const parsed = JSON.parse(raw)
     return parsed && typeof parsed === "object" ? parsed : {}
@@ -57,6 +60,8 @@ const LOCK_POLL_MS = 40
 const sleepSync = (ms) => { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms) }
 function withLock(path, fn) {
   const lock = `${path}.lock`
+  // 目录必须先建：不然锁文件 wx 永远 ENOENT → 每次落盘白旋 5s 后静默丢弃（便携环境实测）
+  try { mkdirSync(dirname(path), { recursive: true }) } catch { /* 建不了目录就让锁失败、放弃落盘 */ }
   const token = `${process.pid} ${Date.now()} ${Math.random().toString(36).slice(2)}`
   const tryAcquire = () => {
     try { writeFileSync(lock, token, { flag: "wx" }); return true }
@@ -92,6 +97,13 @@ export function latestRefresh(credential, path = DEFAULT_CRED_PATH) {
   return typeof entry?.refresh === "string" ? entry.refresh : ""
 }
 
+// 完整条目（refresh + mintedAt）：session 据此判断「盘上是否比内存新」，
+// 落盘失败后盘上是旧死值，无条件采纳会毁掉内存活链（0.3.4 实测回归）
+export function latestEntry(credential, path = DEFAULT_CRED_PATH) {
+  const entry = readCredentials(path)[fingerprint(credential)]
+  return entry && typeof entry === "object" ? entry : null
+}
+
 // 换出来的 sk- key 也留一份：控制台会话过期时聊天不该跟着挂（本次自检踩到）
 export function latestDerivedKey(credential, path = DEFAULT_CRED_PATH) {
   const entry = readCredentials(path)[fingerprint(credential)]
@@ -122,6 +134,7 @@ function writeEntry(credential, patch, path = DEFAULT_CRED_PATH, guard = null) {
 
 function writeEntryLocked(credential, patch, path, guard) {
   const store = readForWrite(path)
+  if (!store) return   // 读失败（非 ENOENT）：绝不覆盖
   const now = Date.now()
   const id = fingerprint(credential)
   const old = store[id]

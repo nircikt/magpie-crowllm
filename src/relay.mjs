@@ -83,7 +83,9 @@ function sseFromPayload(text, res) {
       if (msg.role) delta.role = msg.role
       if (msg.content) delta.content = msg.content
       if (msg.reasoning_content) delta.reasoning_content = msg.reasoning_content
-      if (msg.tool_calls) delta.tool_calls = msg.tool_calls
+      // 流式 delta.tool_calls 必须带 index：非流式 message.tool_calls 没有 index，
+      // 缺了它宿主把并行多 tool call 全解成 0 号 → 折叠成一个（args 拼坏 JSON）
+      if (msg.tool_calls) delta.tool_calls = msg.tool_calls.map((tc, i) => ({ ...tc, index: tc?.index ?? i }))
       frames.push(`data: ${JSON.stringify({ ...base, choices: [{ index: ch.index ?? 0, delta, finish_reason: null }] })}\n\n`)
       frames.push(`data: ${JSON.stringify({ ...base, choices: [{ index: ch.index ?? 0, delta: {}, finish_reason: ch.finish_reason ?? "stop" }] })}\n\n`)
     }
@@ -337,7 +339,7 @@ function transportError(error) {
   const message = String(error?.message ?? error)
   const timeout = /timeout|timed out/i.test(message)
   const why = timeout
-    ? `上游 ${Math.round(TTFB_TIMEOUT_MS / 1000)}s 内没有响应（继续等待可能已经计费，未自动重试）`
+    ? `上游超时（${message}；继续等待可能已经计费，未自动重试）`
     : `连不上 CrowLLM：${message}`
   // kept：这是网络/上游问题，不是账号失效——别让宿主把账号标成退出登录（A5）
   return new ApiError(timeout ? 504 : 503, CODES.upstream, why, { kept: true })
@@ -455,6 +457,11 @@ export function createRelay({ fetchImpl, getAuth, tokenOf, getHeaders = () => ({
         break
       } catch (error) {
         lastError = error
+        // 非法请求形状（GET 带 body / 坏 URL）：调用方错误，重试无意义，也不是上游网络故障
+        if (error?.name === "TypeError" && /cannot have body|invalid header|invalid url|failed to parse|not a valid/i.test(String(error?.message ?? ""))) {
+          lastError = new ApiError(400, CODES.invalidRequest, `请求不合法：${error.message}`)
+          break
+        }
         // 只对 GET 的连接层失败重试一次；POST 重发 = 双倍计费；超时也不重试（可能已在计费）
         if (error?.status) break   // 已归一的业务/请求错误：重试无意义
         const isGet = String(init?.method ?? "GET").toUpperCase() === "GET"
@@ -477,7 +484,14 @@ export function createRelay({ fetchImpl, getAuth, tokenOf, getHeaders = () => ({
         if (Array.isArray(payload) && payload[0]?.error) payload = payload[0]
         return errorResponseOf(asApiError(res.status, payload))
       }
-      return res
+      // 成功体也要有上限 + sniff：/models 回 200+success:false 信封时不能当成功透传（静默空目录）
+      try {
+        const boundedModelsOk = await withBodyTimeout(res, init?.signal)
+        const out = await sniffBusinessError(boundedModelsOk)
+        return out instanceof Response ? out : errorResponseOf(out)
+      } catch (error) {
+        return errorResponseOf(error?.status ? error : transportError(error))
+      }
     }
 
     if (!res.ok) {
@@ -491,7 +505,8 @@ export function createRelay({ fetchImpl, getAuth, tokenOf, getHeaders = () => ({
       // 上游写 60 也不透传：免费通道是每分钟窗口，睡满 60 秒纯浪费（实测 usage.jsonl
       // 5/45 次 429 造成 60s 空等）。封顶 10 秒，赶上新窗口概率更高，赶不上快速报错。
       const ra = Number(res.headers.get("retry-after") ?? 0)
-      if (err.status === 429) err.retryAfter = Math.min(ra > 0 ? ra : 10, 10)
+      // 欠费类 429（noRetry）不带 retry-after：充值才会好，让宿主立即失败把文案给用户
+      if (err.status === 429 && !err.noRetry) err.retryAfter = Math.min(ra > 0 ? ra : 10, 10)
       return errorResponseOf(err)
     }
 
@@ -510,7 +525,8 @@ export function createRelay({ fetchImpl, getAuth, tokenOf, getHeaders = () => ({
 
     if (wantsSse) {
       // 客户端要流、上游给了裸 JSON：可能是正常结果，也可能是业务错误；同样防 body 挂死
-      const boundedJson = await withBodyTimeout(res, init?.signal, ERROR_BODY_MS).catch(() => null)
+      // 可能是慢思考模型的合法完整结果：给与非流式同等的 120s 预算，别把已计费的答案掐成 504
+      const boundedJson = await withBodyTimeout(res, init?.signal, BODY_TIMEOUT_MS).catch(() => null)
       if (!boundedJson) return errorResponseOf(transportError(new Error("upstream body timeout")))
       const text = await boundedJson.text().catch(() => "")
       try {

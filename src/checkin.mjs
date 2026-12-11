@@ -62,13 +62,20 @@ export function createCrewRunner({ consoleClient, log = () => {} } = {}) {
     const partial = () => ({
       active: true, outcome: "partial", timed_out: true, claimed, credit, creditUsd: quotaToUsd(credit), spins,
       left: Math.max(0, Number(bank?.small?.earned ?? 0) - Number(bank?.small?.spent ?? 0)),
+      bank: { small: bank?.small ?? null, daily: bank?.daily ?? null },
       pendingVisits: [], detail,
       message: "时间到：已完成部分动作（结果已入账），再调一次 crew_daily 继续剩下的",
     })
+    // detail 不带 bank：10 转 = 10 份完整 bank 副本（数 KB 冗余）；最终结果附一份紧凑 bank
+    const brief = (out) => {
+      if (!out || typeof out !== "object") return {}
+      const { bank: _bank, ...rest } = out
+      return rest
+    }
     const step = async (name, fn) => {
       try {
         const out = await bounded(fn())
-        detail.push({ step: name, ok: true, ...(out ?? {}) })
+        detail.push({ step: name, ok: true, ...brief(out) })
         return out
       } catch (error) {
         detail.push({ step: name, ok: false, error: String(error?.message ?? error), status: error?.status ?? 0 })
@@ -176,6 +183,7 @@ export function createCrewRunner({ consoleClient, log = () => {} } = {}) {
       creditUsd: quotaToUsd(credit),
       spins,
       left: finalLeft,
+      bank: { small: bank?.small ?? null, daily: bank?.daily ?? null },
       pendingVisits,
       resetsAt: Number(bank?.daily?.resets_at ?? wheel0?.bank?.daily?.resets_at ?? 0) || 0,
       detail,
@@ -207,7 +215,7 @@ export function createCheckinHook({ consoleClient, runner, log = () => {} } = {}
     const token = consoleOf(auth)
     let status
     try {
-      status = await consoleClient.crewStatus({ token })
+      status = await consoleClient.crewStatus({ token, timeoutMs: 10_000 })   // hook 总预算：状态 10s + run 35s < 宿主 55s
     } catch (error) {
       return { outcome: "failed", message: `读 Crew 状态失败：${error?.message ?? error}` }
     }
@@ -225,7 +233,7 @@ export function createCheckinHook({ consoleClient, runner, log = () => {} } = {}
     }
     let result
     try {
-      result = await runner.run({ token, status, deadlineMs: 40_000 })
+      result = await runner.run({ token, status, deadlineMs: 35_000 })
     } catch (error) {
       if (error?.status === 401) {
         return {

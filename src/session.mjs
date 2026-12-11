@@ -11,7 +11,7 @@
 //   <JWT>           → 直接当 access_token 用，过期就没救（用户手动贴的那种）
 //   <其它串>        → 当作刷新 Cookie，按需换新 access_token，付 Set-Cookie 轮换
 import { ConsoleError } from "./errors.mjs"
-import { latestRefresh, saveRefresh } from "./credstore.mjs"
+import { latestEntry, saveRefresh } from "./credstore.mjs"
 
 const BASE = "https://crowllm.com"
 const REFRESH_PATH = "/api/user/auth/refresh"
@@ -65,13 +65,25 @@ export function createConsoleSession({
 } = {}) {
   let raw = String(credential ?? "").trim()
   // 站点会把还没轮换的旧值作废：只要本机记过更新的一枚，就用它
-  let refresh = isRefreshCookieValue(raw) ? latestRefresh(raw, credPath) || raw : ""
+  const initialEntry = isRefreshCookieValue(raw) ? latestEntry(raw, credPath) : null
+  let refresh = isRefreshCookieValue(raw)
+    ? (typeof initialEntry?.refresh === "string" && initialEntry.refresh ? initialEntry.refresh : raw)
+    : ""
+  // 内存 refresh 有多新：盘上值只有比它新才采纳 —— 落盘失败后盘上是旧死值，
+  // 无条件采纳会毁掉内存活链 → 假 401（0.3.4 实测回归）
+  let refreshMintedAt = Number(initialEntry?.mintedAt ?? 0) || 0
   let access = looksLikeJwt(raw) ? raw : ""
   let expiresAt = access ? jwtExpiryMs(access) : 0
+  let lastMintAt = 0
   let inflight = null
 
   // 有刷新链才提前 2 分钟换新；纯 JWT（没救）按硬过期判，别提前最多 2 分钟谎报过期
-  const expired = (at = expiresAt) => (at > 0 ? at - (refresh ? LEAD_MS : 0) <= now() : true)
+  const expired = (at = expiresAt) => {
+    if (at > 0) return at - (refresh ? LEAD_MS : 0) <= now()
+    // 过期时间未知 + 有刷新链：铸后保守信任 60s，别每次调用都重铸（轮换风暴）
+    if (refresh && lastMintAt) return now() - lastMintAt >= 60_000
+    return true
+  }
 
   // 一次刷新 = 一次轮换：一定要落盘，不管调用方是谁
   const persistRotated = async (value, mintedAt) => {
@@ -131,14 +143,17 @@ export function createConsoleSession({
     const rotated = cookieOf(res.headers?.getSetCookie?.() ?? res.headers?.get?.("set-cookie") ?? "")
     if (rotated && rotated !== cookieValue) {
       refresh = rotated
-      // 旧值很快失效，必须把最新那枚留给下一次（跨重启、跨进程）
+      refreshMintedAt = mintedAt   // 内存是权威：落盘失败也不许被盘上旧值盖掉
+      // 旧值很快失效��必须把最新那枚留给下一次（跨重启、跨进程）
       await persistRotated(rotated, mintedAt)
       log("refreshed the console session cookie (rotated)", "debug")
     } else {
+      if (cookieValue !== refresh) refreshMintedAt = 0
       refresh = cookieValue
     }
     access = token
     expiresAt = Number(data.access_expires_at ?? 0) * 1000 || jwtExpiryMs(token)
+    lastMintAt = now()
     log(`minted a console access token (valid ${Math.max(0, Math.round((expiresAt - now()) / 1000))}s)`, "debug")
     return access
   }
@@ -148,8 +163,13 @@ export function createConsoleSession({
     // 跨进程轮换：别的进程可能已经换了新 Cookie 落盘。本会话内存值不重读就永远是旧的，
     // 两枚候选全被站点作废 → 假 401（credstore 里明明有活链）。每次 mint 前重读一次盘。
     if (isRefreshCookieValue(raw)) {
-      const stored = latestRefresh(raw, credPath)
-      if (stored && stored !== refresh) refresh = stored
+      const entry = latestEntry(raw, credPath)
+      const stored = typeof entry?.refresh === "string" ? entry.refresh : ""
+      const storedAt = Number(entry?.mintedAt ?? 0) || 0
+      if (stored && stored !== refresh && storedAt > refreshMintedAt) {
+        refresh = stored
+        refreshMintedAt = storedAt
+      }
     }
     const candidates = [refresh, raw].filter((v, i, arr) => v && arr.indexOf(v) === i)
     let last
@@ -161,9 +181,12 @@ export function createConsoleSession({
         if (error?.status !== 401) throw error
         // 401 回退前再查一次盘：并发进程可能刚好在这几秒里轮换出了新值
         if (isRefreshCookieValue(raw)) {
-          const stored = latestRefresh(raw, credPath)
-          if (stored && stored !== refresh && !candidates.includes(stored)) {
+          const entry = latestEntry(raw, credPath)
+          const stored = typeof entry?.refresh === "string" ? entry.refresh : ""
+          const storedAt = Number(entry?.mintedAt ?? 0) || 0
+          if (stored && stored !== refresh && storedAt > refreshMintedAt && !candidates.includes(stored)) {
             refresh = stored
+            refreshMintedAt = storedAt
             candidates.splice(candidates.indexOf(candidate) + 1, 0, stored)
           }
         }

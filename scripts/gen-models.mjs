@@ -8,7 +8,7 @@
 //
 // 用法：node scripts/gen-models.mjs            （要能访问 crowllm.com）
 //      node scripts/gen-models.mjs --facts-only（只重新抓事实，不动 PRICED_IDS）
-import { readFileSync, writeFileSync } from "node:fs"
+import { readFileSync, writeFileSync, renameSync } from "node:fs"
 import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
 
@@ -22,7 +22,7 @@ async function timedFetch(url, init = {}) {
 const root = dirname(dirname(fileURLToPath(import.meta.url)))
 const target = join(root, "src", "models.generated.mjs")
 const PKG = JSON.parse(readFileSync(join(root, "package.json"), "utf8"))
-const UA = `magpie-crowllm-${PKG.version}`   // UA 与插件版本同源，别写死
+const UA = `magpie-crowllm/${PKG.version}`   // UA 与插件同源同形状（provider.mjs），别写死
 const BASE = "https://crowllm.com"
 
 const factsOnly = process.argv.includes("--facts-only")
@@ -30,7 +30,11 @@ const factsOnly = process.argv.includes("--facts-only")
 async function json(path) {
   const res = await timedFetch(BASE + path, { headers: { "user-agent": UA, accept: "application/json" } })
   if (!res.ok) throw new Error(`${path} ${res.status}`)
-  return res.json()
+  // body 也纳入 20s 预算：headers 到了 body 挂死不能把脚本永久吊住
+  let rejectTimer
+  const guard = new Promise((_, rej) => { rejectTimer = rej })
+  const t = setTimeout(() => rejectTimer(new Error(`${path} body timeout`)), 20_000)
+  try { return await Promise.race([res.json(), guard]) } finally { clearTimeout(t) }
 }
 
 // 旧表当事实缓存：新表里没有的 id 把旧 facts 带上（站点没有的模型不保留）
@@ -105,5 +109,8 @@ export const DROPPED_IDS = ${JSON.stringify(dropped, null, 0)}
 export const PRICED_IDS = ${JSON.stringify(pricedIds, null, 0)}
 export const MODEL_ROWS = ${JSON.stringify(out, null, 2)}
 `
-writeFileSync(target, body, "utf8")
+// 原子写：半截文件会毁掉 models.generated.mjs，插件直接加载失败
+const tmp = target + ".tmp-" + process.pid
+writeFileSync(tmp, body, "utf8")
+renameSync(tmp, target)
 console.log(`wrote ${out.length} priced models (${out.filter((r) => r.free).length} free), dropped ${dropped.length} unpriced ids`)

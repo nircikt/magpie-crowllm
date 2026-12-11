@@ -57,43 +57,52 @@ const CREDIT = /insufficient_(?:balance|credit|quota|funds)|quota_exceeded|quota
 
 // 先模型级、后账号级、再额度、最后服务端错误
 export function asApiError(status, payload) {
+  // trim-pick：?? 不跳空串，顶层 message:"" 会遮蔽嵌套 error.message（O4–O6 明文规则）
+  const pick = (...vals) => {
+    for (const v of vals) {
+      const s = String(v ?? "").trim()
+      if (s) return s
+    }
+    return ""
+  }
   // error.type 也是业务码（OpenAI 的 insufficient_quota 就放在 type 里）
-  const code = String(payload?.code ?? payload?.error?.code ?? payload?.error_code ?? payload?.error?.type ?? "")
-  const msg = String(payload?.message ?? payload?.error?.message ?? payload?.error_msg ?? (typeof payload?.error === "string" ? payload.error : "") ?? "")
+  const code = pick(payload?.code, payload?.error?.code, payload?.error_code, payload?.error?.type)
+  const msg = pick(payload?.message, payload?.error?.message, payload?.error_msg, typeof payload?.error === "string" ? payload.error : "")
+  // HTTP 2xx 但信封带数字 4xx/5xx 码（Gemini 错误帧 / new-api 200 信封）：
+  // 用信封码当状态提示，否则限流/认证语义被吞成 502（宿主当普通抖动重试）
+  const numeric = Number(code)
+  const st = status >= 200 && status < 300 && Number.isInteger(numeric) && numeric >= 400 && numeric < 600 ? numeric : status
 
   if (PLAN_GATE.test(msg))
     return new ApiError(403, CODES.modelUnavailable, msg, { kept: true })
-  if (MODEL_ONLY.test(code) || MODEL_ONLY.test(msg))
-    return new ApiError(404, CODES.modelUnavailable, msg || "模型不可用")
-
-  // 认证失败：CrowLLM 对无效 key 有时回 401、有时回 **429**（实测 /v1/chat/completions 回
-  // 429 + "This API key is not valid."），文案比状态码可靠，所以先按文案判、只在这几个码上认。
-  // 文案优先、不限状态码：站点会用 200 信封 / 429 说「key 无效 / AUTH_UNAUTHORIZED」
+  // 容量/计划文案必须先于 model_not_found 码：站点 plan-gate 信封带 code:"model_not_found"
+  // （实测 503 "No provider is serving … for your plan right now"），先判码会 404 错误搁置模型
+  if (CAPACITY.test(code) || CAPACITY.test(msg))
+    return new ApiError(503, CODES.upstream, msg || "上游繁忙，请稍后重试", { kept: true })
+  // 认证失败：CrowLLM 对无效 key 有时回 401、有时回 429（实测），文案比状态码可靠。
+  // 站点会用 200 信封 / 429 说「key 无效 / AUTH_UNAUTHORIZED」，所以文案优先、不限状态码。
   const authSaid = AUTH_FAIL.test(code) || AUTH_FAIL.test(msg)
   if (authSaid)
     return new ApiError(401, CODES.sessionExpired, msg || "API key 无效或已停用")
-  // 401 但文案里没有任何认证信号（Cloudflare/代理的 HTML 401、网关抖动）→ 保留账号
+  if (MODEL_ONLY.test(code) || MODEL_ONLY.test(msg))
+    return new ApiError(404, CODES.modelUnavailable, msg || "模型不可用")
   // 401 但没有认证信号（Cloudflare/代理 HTML、网关抖动）：保留账号。
   // 真认证失败的文案一定命中 AUTH_FAIL（站点实测两种形状都命中），不靠「有没有文案」猜。
-  if (status === 401)
+  if (st === 401)
     return new ApiError(401, CODES.sessionExpired, msg || "API key 无效或已停用", { kept: true })
 
-  // 上游过载：503 可重试，绝不判账号/模型
-  if (CAPACITY.test(code) || CAPACITY.test(msg))
-    return new ApiError(503, CODES.upstream, msg || "上游繁忙，请稍后重试", { kept: true })
-
   // 欠费/额度：充值才会好，重试无意义 —— 不带 retry-after，宿主立即失败并把文案给用户
-  if (status === 402 || CREDIT.test(code) || CREDIT.test(msg))
-    return new ApiError(429, CODES.rateLimited, `额度或余额不足，无法继续调用，请充值后再试（上游原文：${msg || status}）`, { kept: true })
+  if (st === 402 || CREDIT.test(code) || CREDIT.test(msg))
+    return new ApiError(429, CODES.rateLimited, `额度或余额不足，无法继续调用，请充值后再试（上游原文：${msg || status}）`, { kept: true, noRetry: true })
   // 限流：上游免费通道是「每分钟」窗口（实测 5 次突发就连着 429）。retry-after 原样透传 60 秒
   // 会让用户在聊天里干等一分钟，所以砍到 10 秒：更大概率赶上新窗口，赶不上就快速报错。
-  if (status === 429) {
+  if (st === 429) {
     return new ApiError(429, CODES.rateLimited, msg || "上游限流，请稍后重试", { retryAfter: 10, kept: true })
   }
 
-  if (status >= 500) return new ApiError(status, CODES.upstream, msg || "上游错误")
+  if (st >= 500) return new ApiError(st, CODES.upstream, msg || "上游错误")
   // 错误信封绝不带 2xx 出去（200 + {error:"…"} 的字符串形态也要归一成真实错误）
-  return new ApiError(status >= 400 ? status : 502, code || CODES.invalidRequest, msg || "请求失败")
+  return new ApiError(st >= 400 ? st : 502, code || CODES.invalidRequest, msg || "请求失败")
 }
 
 // 把 ApiError 转成 Response（429 自动带 retry-after）

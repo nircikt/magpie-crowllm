@@ -1,5 +1,59 @@
 # CHANGELOG
 
+## 0.3.4 — 2026-12-11
+
+第三轮全量 bug 审计（两个独立审计会话 + 主会话逐行复核）后的集中修复。111 项回归测试全绿。
+
+### P1（错误路由 / 登录死循环 / 丢链回归）
+
+- **plan-gate 信封被 404 搁置模型**：站点 pro-only 模型回 `503 + code:"model_not_found" +
+  "No provider is serving … for your plan right now"`（真机实测），MODEL_ONLY 先判码 → 404
+  搁置模型（跨账号连坐），违反自家「容量/计划 → 503 kept 可重试」铁律。CAPACITY 文案判定
+  提前到 MODEL_ONLY 码判定之前。
+- **控制台令牌带 Bearer 前缀登录死循环**：方式② validate 剥 Bearer 后放行，存储却原样带前缀；
+  consoleOf 拒空格 → "" → loader 401「重新登录」→ 再登再 401。consoleOf 现在与 validate 同口径剥 Bearer。
+- **落盘失败后内存活链被盘上死值覆盖（0.3.3 回归）**：mint 前重读无条件采纳盘值；persist 失败一次后
+  盘上是旧死值，内存活链被毁 → 假 401。session 记录 refreshMintedAt，盘值只有更新才采纳；
+  轮换成功立刻 stamp（内存是权威）。credstore 新增 latestEntry 暴露 mintedAt。
+
+### P2（竞态 / 形状 / 串账号 / 挂死）
+
+- **usage 控制台失败回退串账号**：cachedValue 回退不查 cachedBy → B 的卡片显示 A 的余额。按账号隔离。
+- **billingCache 失败改 by 不改 value**：A 的账单挂到 B 名下，5s/60s 两条路径都串。失败时只保留本账号旧值。
+- **catalog /v1/models 挂死拖垮 pricing**：Promise.all 一起等 12s → 静态兜底循环。models 独立 4s 预算 + 吞错，
+  pricing 成功目录即成功。
+- **credstore 非 ENOENT 读错误当空库**：EACCES/EBUSY 时全量重写抹掉别的账号活链。仅 ENOENT 建新库，其余中止写入。
+- **credstore 目录缺失白旋 5s**：锁文件 wx 永远 ENOENT → 每次落盘静默丢弃 + 阻塞事件循环。withLock 先 mkdir。
+- **console 200 信封 AUTH_UNAUTHORIZED 不归一 401**：刷新重试与「重新登录」提示全失效。归一 401。
+- **200 信封数字码被吞成 502**：Gemini 错误帧/new-api 200 信封带 429/401 数字码时语义丢失。
+  asApiError 用信封数字码当状态提示（429 带 retry-after、401 走认证）。
+- **裸 JSON 补帧 tool_calls 缺 index**：非流式 message.tool_calls 没有 index，宿主把并行多 call 全解成 0 号
+  → 折叠成一个（args 拼坏 JSON）。合成 delta 时补 index。
+- **session 过期时间未知 + ���新链 → 每次重铸**：expiresAt=0 恒过期 → 轮换风暴。铸后保守信任 60s。
+- **usage self=null 判耗尽**：success:true data:null 被当钱包 0 → used:100。按失败/未知处理。
+- **checkin hook 状态读取无预算**：crewStatus 默认 20s + 401 重试最坏 60s，加 run 40s 超宿主硬限。
+  状态 10s + run 35s。
+- **catalog __proto__ 定价行污染原型**：条目静默消失 + 原型被改。目录对象 Object.create(null)。
+- **console force 刷新网络错掩盖原始 401**：上层拿到 status 0 显示「暂时不可达」而非「重新登录」。保留原始 401。
+
+### P3（健壮性 / 精度 / 体积）
+
+- **欠费 429 被强加 retry-after**：CREDIT 类 429 本意「立即失败」，relay 统一加 10s 让宿主空转重试。noRetry 标记豁免。
+- **/models 成功体无看门狗也不 sniff**：body 挂死吊宿主；200+success:false 信封当成功透传 → 静默空目录。补 withBodyTimeout + sniff。
+- **GET 带 body 的 TypeError 被重试且误报 503**：调用方错误归一 400，单次不重试。
+- **msg 提取 ?? 不跳空串**：顶层 message:"" 遮蔽嵌套 error.message → 认证文案丢失。trim-pick。
+- **wantsSse 裸 JSON 成功体只给 15s**：慢思考模型已计费的答案被掐成 504。改 120s（与非流式同预算）。
+- **transportError 谎报固定 30s**：各阶段超时都报「30s 内没有响应」。改为带真实原因。
+- **tools max_spins=0 被 || 吞成 10**：NaN 才回落默认，0/负数钳到 1，小数 floor。
+- **tools key 空名建无名 key**：空白名回落 magpie。
+- **tools quota 单位硬编码**：改与 provider 同源 QUOTA_PER_UNIT。
+- **tools meta()/free_models/model_health 串组**：meta(group) 显式传组；免费货架固定读 free 组；
+  model_health 读全量（不过滤分组）保证在架状态准。
+- **usage 并发卡片刷新无去重**：3 并发 = 3 次上游。按 who inflight 去重。
+- **checkin detail 每步带完整 bank**：10 转 = 10 份 bank 副本（数 KB）。detail 去 bank，最终结果附一份紧凑 bank。
+- **catalog 动态 endpoints 漂移**：rowFromPricing 不读 live supported_endpoint_types → 新模型恒落 openai。跟站点 live 数据走。
+- **gen-models body 无上限/非原子写/UA 形状漂移**：json() 纳入 20s race；tmp+rename 原子写；UA 与 provider 同源同形状。
+
 ## 0.3.3 — 2026-12-11
 
 第二轮全量 bug 审计（两个���立审计会话 + 主会话逐行复核）后的集中修复。86 项回归测试全绿。

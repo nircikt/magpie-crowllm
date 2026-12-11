@@ -45,6 +45,8 @@ export function createUsageReader({ fetchImpl = globalThis.fetch, consoleClient,
       subsP,
     ])
     if (self?.__error) throw self.__error
+    // success:true 但 data:null 是异常空数据：按失败走（回退旧值/报错），绝不判「钱包 0 = 耗尽」
+    if (!self || typeof self !== "object") throw new Error("CrowLLM 控制台返回了空的 self 数据（额度按未知处理）")
 
     const windows = []
     const wallet = usd(self?.quota)
@@ -139,6 +141,8 @@ export function createUsageReader({ fetchImpl = globalThis.fetch, consoleClient,
   let cachedValue = null
   let failedAt = 0
   let failedBy = ""
+  // 并发卡片刷新去重（catalog/group/key 都有 inflight，usage 此前没有：3 并发 = 3 次上游）
+  const consoleInflight = new Map()
 
   async function readInner(getAuth, _provider, options = {}) {
       const auth = await getAuth()
@@ -152,15 +156,17 @@ export function createUsageReader({ fetchImpl = globalThis.fetch, consoleClient,
           if (cachedValue && cachedBy === who) return cachedValue
           return { plan: "", user: who, windows: [], error: "CrowLLM 控制台暂时不可达（刚才失败过，5 秒内不重试）", signIn: "kept", actions: ACTIONS }
         }
+        if (consoleInflight.has(who)) return consoleInflight.get(who)
+        const p = (async () => {
         try {
           const value = await viaConsole(auth, options)
           cachedValue = value
-          cachedAt = now
+          cachedAt = Date.now()
           cachedBy = who
           failedAt = 0
           return value
         } catch (error) {
-          if (error?.status !== 401) { failedAt = now; failedBy = who }
+          if (error?.status !== 401) { failedAt = Date.now(); failedBy = who }
           if (error?.status === 401) {
             // 控制台令牌过期 ≠ sk- key 失效：保留账号，只提示重新贴令牌
             return {
@@ -173,17 +179,22 @@ export function createUsageReader({ fetchImpl = globalThis.fetch, consoleClient,
             }
           }
           log(`usage console failed: ${error?.message ?? error}`)
-          // 网络/5xx：保留上次窗口，别把卡片清空，也别判账号掉线
+          // 网络/5xx：保留上次窗口，别把卡片清空，也别判账号掉线。
+          // 跨账号隔离：缓存可能是【别的账号】的，B 的卡片绝不显示 A 的余额
+          const stale = cachedBy === who ? cachedValue : null
           const why = String(error?.message ?? error)
           return {
-            plan: cachedValue?.plan ?? "",
+            plan: stale?.plan ?? "",
             user: whoOf(auth),
-            windows: cachedValue?.windows ?? [],
+            windows: stale?.windows ?? [],
             error: `CrowLLM 控制台暂时不可达（${why}）：下面可能是上次的数据`,
             signIn: "kept",
             actions: ACTIONS,
           }
-        }
+        } finally { consoleInflight.delete(who) }
+        })()
+        consoleInflight.set(who, p)
+        return p
       }
       // 账号里的 key 本身不成立（粘进中文/换行之类）时别把话说成「只有 sk- key」
       if (keyOf(auth) && !apiKeyOf(auth)) {
@@ -211,7 +222,10 @@ export function createUsageReader({ fetchImpl = globalThis.fetch, consoleClient,
         billingCache = { at: now, by: who, value: billing, failedAt: 0 }
         return billing
       }
-      billingCache = { ...billingCache, by: who, failedAt: now }
+      // 失败时只保留【本账号】的旧值；把 A 的 value 挂到 B 名下 = 两条路径串账号
+      billingCache = billingCache.by === who
+        ? { ...billingCache, failedAt: now }
+        : { at: 0, by: who, value: null, failedAt: now }
       return {
         plan: "",
         user: whoOf(auth),

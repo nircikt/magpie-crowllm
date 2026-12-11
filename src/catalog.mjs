@@ -10,6 +10,8 @@ import { MODEL_ROWS, USER_AGENT, modelEntry } from "./provider.mjs"
 const OK_TTL = 10 * 60_000
 const FAIL_TTL = 30_000
 const TIMEOUT_MS = 12_000
+// /v1/models 只贡献 liveIds 元数据：独立短预算，绝不把主源 pricing 一起拖到超时
+const MODELS_TIMEOUT_MS = 4_000
 
 const byId = new Map(MODEL_ROWS.map((r) => [r.id, r]))
 
@@ -33,6 +35,10 @@ function rowFromPricing(entry, facts) {
     completionRatio: Number(entry.completion_ratio ?? 1) || 1,
     price,
     groups,
+    // 协议跟着站点 live 数据走：静态表漂移/新模型不该恒落 openai 默认（claude/gemini 原生线丢失）
+    endpoints: Array.isArray(entry.supported_endpoint_types) && entry.supported_endpoint_types.length
+      ? entry.supported_endpoint_types
+      : base.endpoints ?? ["openai"],
     context: Number(f.context ?? base.context ?? 0) || 0,
     output: Number(f.output ?? base.output ?? 0) || 0,
     reasoning: typeof f.reasoning === "boolean" ? f.reasoning : base.reasoning === true,
@@ -68,12 +74,21 @@ export function createCatalog({ fetchImpl = globalThis.fetch, base = "https://cr
     const guard = new Promise((_, reject) => { timerReject = reject })
     const timer = setTimeout(() => { ctrl.abort(new Error("catalog timeout")); timerReject(new Error("catalog timeout")) }, TIMEOUT_MS)
     const headers = { "user-agent": userAgent, accept: "application/json" }
+    // models 独立 4s 预算 + 吞错：它挂死不能拖垮 pricing（此前 Promise.all 一起等 12s → 静态兜底循环）
+    const modelsCtrl = new AbortController()
+    let modelsReject
+    const modelsGuard = new Promise((_, reject) => { modelsReject = reject })
+    const modelsTimer = setTimeout(() => { modelsCtrl.abort(new Error("models timeout")); modelsReject(new Error("models timeout")) }, MODELS_TIMEOUT_MS)
+    const modelsP = (async () => {
+      try {
+        const r = await Promise.race([fetchImpl(`${base}/v1/models`, { headers, signal: modelsCtrl.signal }), modelsGuard])
+        if (!r?.ok) return null
+        return await Promise.race([r.json(), modelsGuard])
+      } catch { return null } finally { clearTimeout(modelsTimer) }
+    })()
     try {
-      const [pricingRes, modelsRes] = await Promise.race([
-        Promise.all([
-          fetchImpl(`${base}/api/pricing`, { headers, signal: ctrl.signal }),
-          fetchImpl(`${base}/v1/models`, { headers, signal: ctrl.signal }).catch(() => null),
-        ]),
+      const pricingRes = await Promise.race([
+        fetchImpl(`${base}/api/pricing`, { headers, signal: ctrl.signal }),
         guard,
       ])
       if (!pricingRes.ok) throw new Error(`pricing ${pricingRes.status}`)
@@ -81,7 +96,7 @@ export function createCatalog({ fetchImpl = globalThis.fetch, base = "https://cr
       const rows = Array.isArray(payload?.data) ? payload.data : []
       if (rows.length === 0) throw new Error("pricing empty")
       const official = payload?.official_pricing && typeof payload.official_pricing === "object" ? payload.official_pricing : {}
-      const out = {}
+      const out = Object.create(null)   // "__proto__" 定价行不许污染原型（条目静默消失）
       let skipped = 0
       for (const entry of rows) {
         const groups = entry.enable_groups ?? []
@@ -92,11 +107,8 @@ export function createCatalog({ fetchImpl = globalThis.fetch, base = "https://cr
       // 过滤后为空 = 这个分组当前无货：视同失败（短 TTL + 兜底），绝不把 {} 当成功缓存
       if (Object.keys(out).length === 0) throw new Error(`pricing empty after group "${group}" filter`)
       if (skipped) log(`catalog: ${skipped} models are outside group "${group}" and were hidden`)
-      let liveIds = 0
-      if (modelsRes?.ok) {
-        const list = await Promise.race([modelsRes.json(), guard]).catch(() => null)
-        liveIds = (Array.isArray(list?.data) ? list.data : []).filter((x) => x?.id).length
-      }
+      const list = await modelsP   // ≤4s，独立预算；pricing 已成功，目录不受 models 挂死影响
+      const liveIds = (Array.isArray(list?.data) ? list.data : []).filter((x) => x?.id).length
       return { models: out, version: String(payload?.pricing_version ?? ""), liveIds }
     } finally {
       clearTimeout(timer)
@@ -150,8 +162,9 @@ export function createCatalog({ fetchImpl = globalThis.fetch, base = "https://cr
       return rows.filter((m) => m.free === true).map((m) => m.id)
     },
 
-    meta() {
-      const c = caches.get(lastGroup)
+    // 显式传组：多账号并发时 lastGroup 可能是【别的账号】刚读的组（串卡）
+    meta(group = lastGroup) {
+      const c = caches.get(group)
       return { ...(c?.meta ?? { pricingVersion: "", fetchedAt: "" }), count: c?.models ? Object.keys(c.models).length : MODEL_ROWS.length }
     },
   }

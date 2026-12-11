@@ -4,8 +4,8 @@ import assert from "node:assert/strict"
 import { CrowLLMPlugin } from "../index.mjs"
 import { createRelay } from "../src/relay.mjs"
 import { tmpdir } from "node:os"
-import { basename, join } from "node:path"
-import { readFileSync, readdirSync, unlinkSync, writeFileSync } from "node:fs"
+import { basename, dirname, join } from "node:path"
+import { mkdirSync, readFileSync, readdirSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs"
 
 import { accountRecord } from "../src/auth.mjs"
 import { createConsoleSession, isRefreshCookieValue } from "../src/session.mjs"
@@ -1256,7 +1256,7 @@ test("usage：订阅拉取失败 ≠ 无订阅 —— 钱包 0 赠金 0 也不�
     },
   }
   const reader = createUsageReader({ consoleClient, fetchImpl: async () => json({}) })
-  const authA = { key: jwtOf(Math.floor(Date.now() / 1000) + 3600, { sub: "acct-a" }) }
+  const authA = { key: jwtOf(Math.floor(Date.now() / 1000) + 3600, { sub: "acct-a" }), metadata: { who: "acct-a" } }
   const out = await reader.read(async () => authA, "crowllm")
   const wallet = out.windows.find((w) => w.name === "钱包")
   assert.equal(wallet.used, undefined, "订阅未知不许判耗尽")
@@ -1264,7 +1264,7 @@ test("usage：订阅拉取失败 ≠ 无订阅 —— 钱包 0 赠金 0 也不�
   failSubs = false
   await reader.read(async () => authA, "crowllm")
   failSubs = true
-  const authB = { key: jwtOf(Math.floor(Date.now() / 1000) + 3600, { sub: "acct-b" }) }
+  const authB = { key: jwtOf(Math.floor(Date.now() / 1000) + 3600, { sub: "acct-b" }), metadata: { who: "acct-b" } }
   const outB = await reader.read(async () => authB, "crowllm")
   assert.ok(!outB.windows.some((w) => w.name === "Pro"), "B 不许显示 A 的订阅")
 })
@@ -1342,4 +1342,353 @@ test("checkin：单跳挂死也按 deadline ��回 partial —— 不超宿�
   const r = await runner.run({ token: "x", deadlineMs: 300 })
   assert.equal(r.timed_out, true)
   assert.ok(Date.now() - t0 < 2000, "到点必须落定 partial")
+})
+
+test("relay：欠费类 429 不带 retry-after（充值才会好，宿主立即失败）；限流 429 封顶 10s", async () => {
+  const credit = relayWith(async () => json({ error: { message: "insufficient_quota: 余额不足", type: "insufficient_quota" } }, 402))
+  const r1 = await credit("https://crowllm.com/v1/chat/completions", { method: "POST", body: "{}" })
+  assert.equal(r1.status, 429)
+  assert.equal(r1.headers.get("retry-after"), null, "欠费不许给 retry-after 让宿主空转重试")
+  const rate = relayWith(async () => json({ error: { message: "too many requests" } }, 429, { "retry-after": "60" }))
+  const r2 = await rate("https://crowllm.com/v1/chat/completions", { method: "POST", body: "{}" })
+  assert.equal(r2.status, 429)
+  assert.equal(r2.headers.get("retry-after"), "10", "上游 60s 砍到 10s")
+})
+
+test("relay：/models 成功体也走 body 看门狗 —— 预先 abort 立刻错误 Response", async () => {
+  const ctrl = new AbortController()
+  ctrl.abort(new Error("stop"))
+  const relay = relayWith(async () => new Response(new ReadableStream({ pull() {} }), { status: 200, headers: { "content-type": "application/json" } }))
+  const res = await relay("https://crowllm.com/v1/models", { signal: ctrl.signal })
+  assert.ok(res.status >= 500, "/models body 挂死/取消必须落定错误")
+})
+
+test("tools：key 空名回落 magpie；quota 单位与 provider 同源", async () => {
+  const { createTools } = await import("../src/tools.mjs")
+  const { QUOTA_PER_UNIT } = await import("../src/provider.mjs")
+  let seenName = null
+  const consoleClient = {
+    ensureKey: async ({ name }) => { seenName = name; return { key: "sk-abc123", id: 1, name, created: false } },
+    self: async () => ({ quota: 0, earned_quota: 0, group: "free" }),
+    subscriptionSelf: async () => ({ subscriptions: [] }),
+    logs: async () => ({ items: [] }),
+  }
+  const catalog = { read: async () => null, entries: () => [], meta: () => ({ count: 0 }) }
+  const tools = createTools({ consoleClient, catalog, runner: {}, storePath: join(tmpdir(), "crowllm-nonstore-" + Date.now() + ".json") })
+  // 未登录时 key 工具先报未登录 —— 用真实 store 形状注入一个账号
+  const store = join(tmpdir(), "crowllm-keystore-" + Date.now() + ".json")
+  writeFileSync(store, JSON.stringify({ "crowllm#t": { type: "api", key: liveToken(), metadata: { savedAt: "2026-12-11T00:00:00Z" } } }))
+  const tools2 = createTools({ consoleClient, catalog, runner: {}, storePath: store })
+  const out = await tools2.key.execute({ name: "   " })
+  assert.equal(out.ok, true)
+  assert.equal(seenName, "magpie", "空白名必须回落 magpie，不建无名 key")
+  const q = await tools2.quota.execute({ logs: 0 })
+  assert.equal(q.quotaPerUsd, QUOTA_PER_UNIT)
+  for (const f of readdirSync(tmpdir()).filter((x) => x.startsWith("crowllm-keystore-") || x.startsWith("crowllm-nonstore-"))) unlinkSync(join(tmpdir(), f))
+})
+
+test("session：落盘失败后内存活链不许被盘上旧死值覆盖（0.3.4 P1 回归）", async () => {
+  const path = join(tmpdir(), "crowllm-sess-" + Date.now() + "-p1.json")
+  const cred = "refreshcookieBBBB1234"
+  saveRefresh(cred, "cookieV1aaaaaaaaaaaa", path, 1000)
+  let seenCookie = ""
+  let n = 0
+  const session = createConsoleSession({
+    credential: cred, credPath: path,
+    persist: async () => { throw new Error("disk on fire") },   // 落盘必失败
+    fetchImpl: async (url, init) => {
+      seenCookie = init.headers.cookie
+      n++
+      const headers = n === 1 ? { "set-cookie": "new_api_refresh=cookieV2bbbbbbbbbbbb; Path=/api/user/auth; HttpOnly" } : {}
+      return new Response(JSON.stringify({ data: { access_token: jwtOf(Math.floor(Date.now() / 1000) + 900), access_expires_at: Math.floor(Date.now() / 1000) + 900 } }), { status: 200, headers })
+    },
+  })
+  await session.accessToken()
+  assert.ok(seenCookie.includes("cookieV1aaaaaaaaaaaa"))
+  // 盘上仍是 V1@1000（落盘失败）；内存是 V2@刚才 —— 重读不许拿 V1 盖掉 V2
+  await session.accessToken({ force: true })
+  assert.ok(seenCookie.includes("cookieV2bbbbbbbbbbbb"), "内存活链被盘上死值覆盖 = 假 401")
+  // 但【更新的】盘值（别的进程轮换）仍要采纳
+  saveRefresh(cred, "cookieV3cccccccccccc", path, Date.now() + 1000)
+  await session.accessToken({ force: true })
+  assert.ok(seenCookie.includes("cookieV3cccccccccccc"), "更新的盘值仍须采纳")
+  for (const f of readdirSync(tmpdir()).filter((x) => x.startsWith(basename(path)))) unlinkSync(join(tmpdir(), f))
+})
+
+test("session：过期时间未知 + 刷新链 → 铸后 60s 内复用，不每次重铸（轮换风暴）", async () => {
+  let calls = 0
+  const session = createConsoleSession({
+    credential: "refreshcookieCCCC1234",
+    credPath: join(tmpdir(), "crowllm-sess-" + Date.now() + "-ttl.json"),
+    fetchImpl: async () => { calls++; return json({ data: { access_token: "opaque-access-token-1234567890" } }) },
+  })
+  await session.accessToken()
+  await session.accessToken()
+  await session.accessToken()
+  assert.equal(calls, 1, "expiresAt=0 不该每次调用都重铸")
+})
+
+test("usage：控制台失败回退不串账号 —— B 的卡片绝不显示 A 的余额", async () => {
+  const { createUsageReader } = await import("../src/usage.mjs")
+  let failB = false
+  const consoleClient = {
+    self: async ({ token }) => {
+      if (failB) throw Object.assign(new Error("self 5xx"), { status: 500 })
+      return { quota: 500000, earned_quota: 0, group: "free" }
+    },
+    subscriptionSelf: async () => ({ subscriptions: [] }),
+  }
+  const reader = createUsageReader({ consoleClient, fetchImpl: async () => json({}) })
+  const authA = { key: jwtOf(Math.floor(Date.now() / 1000) + 3600, { sub: "a" }), metadata: { who: "a" } }
+  const authB = { key: jwtOf(Math.floor(Date.now() / 1000) + 3600, { sub: "b" }), metadata: { who: "b" } }
+  const outA = await reader.read(async () => authA, "crowllm")
+  assert.ok(outA.windows.some((w) => w.name === "钱包" && w.balance === 1))
+  failB = true
+  const outB = await reader.read(async () => authB, "crowllm")
+  assert.ok(!outB.windows.some((w) => w.name === "钱包" && w.balance === 1), "B 不许显示 A 的余额")
+})
+
+test("usage：sk-only 账单失败不串账号 —— B 失败后 5s/60s 内都不许返回 A 的账单", async () => {
+  const { createUsageReader } = await import("../src/usage.mjs")
+  let serveB = false
+  const reader = createUsageReader({
+    consoleClient: {},
+    fetchImpl: async () => serveB ? json({}, 500) : json({ hard_limit_usd: 5 }),
+  })
+  const authA = { key: "sk-" + "a".repeat(40) }
+  const authB = { key: "sk-" + "b".repeat(40) }
+  const outA = await reader.read(async () => authA, "crowllm")
+  assert.ok(outA.windows.some((w) => w.balance === 5))
+  serveB = true
+  const outB = await reader.read(async () => authB, "crowllm")
+  assert.ok(!outB.windows.some((w) => w.balance === 5), "B 失败不许挂 A 的账单")
+  const outB2 = await reader.read(async () => authB, "crowllm")
+  assert.ok(!outB2.windows.some((w) => w.balance === 5), "节流窗口内也不许串")
+})
+
+test("usage：self 为 null（success:true data:null）按未知处理，不判耗尽", async () => {
+  const { createUsageReader } = await import("../src/usage.mjs")
+  const reader = createUsageReader({
+    consoleClient: { self: async () => null, subscriptionSelf: async () => ({ subscriptions: [] }) },
+    fetchImpl: async () => json({}),
+  })
+  const auth = { key: jwtOf(Math.floor(Date.now() / 1000) + 3600) }
+  const out = await reader.read(async () => auth, "crowllm")
+  assert.ok(out.error, "空数据要报错而不是装成功")
+  assert.ok(!out.windows.some((w) => w.used === 100), "未知 ≠ 耗尽")
+})
+
+test("usage：并发卡片刷新去重 —— 3 并发只打一次上游", async () => {
+  const { createUsageReader } = await import("../src/usage.mjs")
+  let calls = 0
+  const reader = createUsageReader({
+    consoleClient: {
+      self: async () => { calls++; await new Promise((r) => setTimeout(r, 30)); return { quota: 0, earned_quota: 0, group: "free" } },
+      subscriptionSelf: async () => ({ subscriptions: [] }),
+    },
+    fetchImpl: async () => json({}),
+  })
+  const auth = { key: jwtOf(Math.floor(Date.now() / 1000) + 3600) }
+  await Promise.all([1, 2, 3].map(() => reader.read(async () => auth, "crowllm")))
+  assert.equal(calls, 1, "并发读必须 inflight 去重")
+})
+
+test("catalog：/v1/models 挂死不拖垮 pricing —— 独立 4s 预算，目录照常成功", async () => {
+  const { createCatalog } = await import("../src/catalog.mjs")
+  const catalog = createCatalog({
+    fetchImpl: async (url) => {
+      if (String(url).includes("/api/pricing")) return json({ data: [{ model_name: "x:free", enable_groups: ["free"], model_ratio: 0, model_price: 0 }], pricing_version: "t", official_pricing: {} })
+      return new Promise(() => {})   // models 永挂
+    },
+  })
+  const t0 = Date.now()
+  const live = await catalog.read("")
+  const elapsed = Date.now() - t0
+  assert.ok(live && Object.keys(live).length === 1, "pricing 成功目录就要成功")
+  assert.ok(elapsed < 8000, "models 挂死最多拖 4s，不是 12s 全失败：" + elapsed)
+})
+
+test("catalog：__proto__ 定价行不许污染原型/吞掉正常模型", async () => {
+  const { createCatalog } = await import("../src/catalog.mjs")
+  const catalog = createCatalog({
+    fetchImpl: async () => json({ data: [
+      { model_name: "__proto__", enable_groups: ["free"], model_ratio: 0, model_price: 0 },
+      { model_name: "ok:free", enable_groups: ["free"], model_ratio: 0, model_price: 0 },
+    ], pricing_version: "t", official_pricing: {} }),
+  })
+  const live = await catalog.read("")
+  assert.ok(live["ok:free"], "正常模型不许消失")
+  assert.equal(Object.getPrototypeOf(live), null, "目录对象必须无原型")
+  assert.equal({}.polluted, undefined)
+})
+
+test("credstore：目录缺失时落盘必须先建目录 —— 不许白旋 5s 后静默丢弃", async () => {
+  const dir = join(tmpdir(), "crowllm-missing-" + Date.now(), "nested")
+  const path = join(dir, "sess.json")
+  const t0 = Date.now()
+  saveRefresh("sk-mkdir", "gggggggggggggggg", path, 1000)
+  assert.ok(Date.now() - t0 < 2000, "不该白旋 5s")
+  assert.equal(latestRefresh("sk-mkdir", path), "gggggggggggggggg")
+  rmSync(join(tmpdir(), basename(dirname(dir))), { recursive: true, force: true })
+})
+
+test("credstore：非 ENOENT 读错误（EISDIR）中止写入，绝不把读不到当空库", async () => {
+  const dir = join(tmpdir(), "crowllm-eisdir-" + Date.now())
+  mkdirSync(dir, { recursive: true })
+  // credPath 指向一个目录：readFileSync 抛 EISDIR（非 ENOENT）→ 必须放弃写入而不是覆盖
+  const out = saveRefresh("sk-eisdir", "hhhhhhhhhhhhhhhh", dir, 1000)
+  assert.equal(out, undefined)
+  assert.ok(statSync(dir).isDirectory(), "目录不许被当文件覆盖")
+  rmSync(dir, { recursive: true, force: true })
+})
+
+test("console：200 信封 AUTH_UNAUTHORIZED 归一 401 → 触发刷新重试", async () => {
+  const { createConsole } = await import("../src/console.mjs")
+  let n = 0
+  const seen = []
+  const client = createConsole({
+    tokenProvider: async ({ force }) => force ? "t2" : "t1",
+    fetchImpl: async (url, init) => {
+      n++
+      seen.push(init.headers.authorization)
+      if (n === 1) return json({ success: false, code: "AUTH_UNAUTHORIZED", message: "session expired" })
+      return json({ success: true, data: { ok: 1 } })
+    },
+  })
+  const out = await client.self({ token: "cred" })
+  assert.deepEqual(out, { ok: 1 })
+  assert.equal(n, 2, "200 信封认证失败必须触发重试")
+  assert.deepEqual(seen, ["Bearer t1", "Bearer t2"])
+})
+
+test("console：force 刷新网络错不许掩盖原始 401", async () => {
+  const { createConsole } = await import("../src/console.mjs")
+  const client = createConsole({
+    tokenProvider: async ({ force }) => { if (force) throw Object.assign(new Error("refresh network down"), { status: 0 }); return "t1" },
+    fetchImpl: async () => json({ message: "invalid token" }, 401),
+  })
+  await assert.rejects(() => client.self({ token: "cred" }), (e) => e.status === 401, "上层要拿到 401 才能提示重新登录")
+})
+
+test("tools：max_spins=0 钳到 1，不许被 || 吞成 10", async () => {
+  const { createTools } = await import("../src/tools.mjs")
+  let seenSpins = null
+  const store = join(tmpdir(), "crowllm-spins-" + Date.now() + ".json")
+  writeFileSync(store, JSON.stringify({ "crowllm#s": { type: "api", key: liveToken(), metadata: { savedAt: "2026-12-11T00:00:00Z" } } }))
+  const tools = createTools({
+    consoleClient: {},
+    catalog: { read: async () => null, entries: () => [], meta: () => ({ count: 0 }) },
+    runner: { run: async ({ maxSpins }) => { seenSpins = maxSpins; return { active: true, outcome: "done", claimed: 0, credit: 0, spins: 0, left: 0, detail: [] } }, summarize: () => "ok" },
+    storePath: store,
+  })
+  await tools.crew_daily.execute({ max_spins: 0 })
+  assert.equal(seenSpins, 1)
+  await tools.crew_daily.execute({ max_spins: 2.9 })
+  assert.equal(seenSpins, 2)
+  for (const f of readdirSync(tmpdir()).filter((x) => x.startsWith("crowllm-spins-"))) unlinkSync(join(tmpdir(), f))
+})
+
+test("checkin：detail 不带 bank 副本（10 转 ≠ 10 份 bank），最终结果附一份紧凑 bank", async () => {
+  const { createCrewRunner } = await import("../src/checkin.mjs")
+  let spent = 0
+  const bigBank = { small: { earned: 3, spent: 0 }, daily: { available: false }, tasks: Array.from({ length: 30 }, (_, i) => ({ key: "t" + i, url: "https://x/" + i })) }
+  const runner = createCrewRunner({
+    consoleClient: {
+      crewStatus: async () => ({ active: true, platforms: [] }),
+      crewWheel: async () => ({ bank: bigBank, clicks: 0, collected: 0, thresholds: [] }),
+      crewSpin: async () => { spent++; return { spin: { id: spent, kind: "credit", quota: 100 }, bank: { ...bigBank, small: { earned: 3, spent } } } },
+    },
+  })
+  const r = await runner.run({ token: "t", maxSpins: 3 })
+  assert.equal(r.spins, 3)
+  assert.ok(r.detail.filter((d) => d.step === "spin").every((d) => !("bank" in d)), "spin detail 不许带 bank")
+  assert.equal(r.bank.small.spent, 3, "最终结果要有一份紧凑 bank")
+  assert.ok(!JSON.stringify(r.detail).includes("https://x/29"), "tasks 大数组不许进 detail")
+})
+
+test("errors：plan-gate 信封带 model_not_found 码 → 503 kept，绝不 404 搁置模型（真机实测形状）", async () => {
+  const { asApiError } = await import("../src/errors.mjs")
+  const e = asApiError(503, { error: { code: "model_not_found", message: "No provider is serving gemini-3.7-flash for your plan right now. Try again shortly or pick another model." } })
+  assert.equal(e.status, 503)
+  assert.equal(e.kept, true)
+  // 真模型下线（无容量文案）仍 404
+  const gone = asApiError(404, { error: { code: "model_not_found", message: "The model `x` does not exist" } })
+  assert.equal(gone.status, 404)
+})
+
+test("errors：200 信封数字码不被吞成 502；空串 message 不遮蔽嵌套 error.message", async () => {
+  const { asApiError } = await import("../src/errors.mjs")
+  const rate = asApiError(200, { code: 429, message: "Too many requests" })
+  assert.equal(rate.status, 429)
+  assert.equal(rate.retryAfter, 10)
+  const auth = asApiError(200, { error: { code: 401, message: "unauthorized" } })
+  assert.equal(auth.status, 401)
+  const shadow = asApiError(200, { message: "", error: { message: "This API key is not valid. (request id: x)" } })
+  assert.equal(shadow.status, 401, "trim-pick：空串顶层 message 不许遮蔽嵌套认证文案")
+})
+
+test("auth：控制台令牌带 Bearer 前缀也能用（登录死循环回归）", async () => {
+  const { consoleOf } = await import("../src/auth.mjs")
+  const jwt = liveToken()
+  assert.equal(consoleOf({ key: "Bearer " + jwt }), jwt)
+  assert.equal(consoleOf({ key: "bearer  " + jwt }), jwt)
+  const stub = await CrowLLMPlugin({}, { fetch: async () => new Response("{}", { status: 500 }) })
+  const m = stub.auth.methods.find((x) => /控制台|console/i.test(x.label ?? x.title ?? x.name ?? "") || x.type === "api")
+  // 方式②的 validate 剥 Bearer 后放行；consoleOf 现在也剥 → 不再 401 死循环
+  assert.equal(consoleOf({ key: "Bearer " + jwt }).length > 0, true)
+})
+
+test("relay：SSE 首帧数字码错误 → 按真实码归一（429 带 retry-after），不吞成 502", async () => {
+  const relay = relayWith(async () => sse(['data: {"code":429,"message":"Too many requests"}\n\n']))
+  const res = await relay("https://crowllm.com/v1/chat/completions", { method: "POST", body: JSON.stringify({ stream: true }) })
+  assert.equal(res.status, 429)
+  assert.equal(res.headers.get("retry-after"), "10")
+})
+
+test("relay：裸 JSON 补帧的 tool_calls 必须带 index（并行多 call 不折叠）", async () => {
+  const relay = relayWith(async () => json({
+    id: "x", choices: [{ index: 0, message: { role: "assistant", tool_calls: [
+      { id: "t1", type: "function", function: { name: "a", arguments: "{}" } },
+      { id: "t2", type: "function", function: { name: "b", arguments: "{}" } },
+    ] }, finish_reason: "tool_calls" }], usage: { total_tokens: 5 },
+  }))
+  const res = await relay("https://crowllm.com/v1/chat/completions", { method: "POST", body: JSON.stringify({ stream: true }) })
+  assert.equal(res.status, 200)
+  const text = await res.text()
+  const frames = text.split("\n\n").filter((f) => f.startsWith("data: ") && f !== "data: [DONE]").map((f) => JSON.parse(f.slice(6)))
+  const tc = frames.find((f) => f.choices?.[0]?.delta?.tool_calls)
+  assert.ok(tc, "要有 tool_calls 帧")
+  assert.deepEqual(tc.choices[0].delta.tool_calls.map((x) => x.index), [0, 1])
+})
+
+test("relay：GET 带 body 的 TypeError → 400 单次，不重试也不误报 503", async () => {
+  let calls = 0
+  const relay = relayWith(async () => { calls++; throw new TypeError("Request with GET/HEAD method cannot have body") })
+  const res = await relay("https://crowllm.com/v1/models", { method: "GET", body: "x" })
+  assert.equal(res.status, 400)
+  assert.equal(calls, 1)
+  // 超时文案不再谎报固定 30s
+  const slow = relayWith(async () => { throw new Error("upstream idle timeout") })
+  const r2 = await slow("https://crowllm.com/v1/models", {})
+  assert.equal(r2.status, 504)
+  const body = await r2.json()
+  assert.ok(!/30s/.test(body.error.message), "超时文案要带真实原因，不是固定 30s")
+})
+
+test("relay：/models 200+success:false 信封必须归一错误，不当成功透传", async () => {
+  const relay = relayWith(async () => json({ success: false, code: "AUTH_UNAUTHORIZED", message: "session expired" }))
+  const res = await relay("https://crowllm.com/v1/models", {})
+  assert.ok(res.status >= 400, "200 信封认证失败不许当成功")
+  assert.equal(res.status, 401)
+})
+
+test("catalog：动态目录 endpoints 跟站点 live 数据走（协议不漂移）", async () => {
+  const { createCatalog } = await import("../src/catalog.mjs")
+  const catalog = createCatalog({
+    fetchImpl: async (url) => String(url).includes("/api/pricing")
+      ? json({ data: [{ model_name: "claude-x", enable_groups: ["free"], model_ratio: 0, model_price: 0, supported_endpoint_types: ["anthropic"] }], pricing_version: "t", official_pricing: {} })
+      : json({ data: [] }),
+  })
+  const live = await catalog.read("")
+  assert.equal(live["claude-x"].api.npm, "@ai-sdk/anthropic", "live endpoints 必须驱动协议选择")
 })

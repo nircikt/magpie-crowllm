@@ -57,8 +57,10 @@ export function createConsole({ fetchImpl = globalThis.fetch, base = "https://cr
     // /api/* 信封：{success, message, data}；success:false 也是失败
     if (payload && typeof payload.success === "boolean") {
       if (!payload.success) {
-        throw new ConsoleError(res.status, payload.message || payload.code || "CrowLLM 拒绝了这次请求", {
-          code: String(payload.code ?? ""),
+        const code = String(payload.code ?? "")
+        // 站点会用 200 信封说认证失败：归一 401，call() 的刷新重试与上层「重新登录」提示才生效
+        throw new ConsoleError(code === "AUTH_UNAUTHORIZED" ? 401 : res.status, payload.message || payload.code || "CrowLLM 拒绝了这次请求", {
+          code,
           body: payload,
         })
       }
@@ -77,7 +79,9 @@ export function createConsole({ fetchImpl = globalThis.fetch, base = "https://cr
       return await attempt(method, path, { ...opts, token })
     } catch (error) {
       if (error?.status !== 401) throw error
-      const fresh = await tokenProvider({ credential: opts.token, force: true })
+      let fresh
+      try { fresh = await tokenProvider({ credential: opts.token, force: true }) }
+      catch { throw error }   // 刷新网络错不能掩盖原始 401（上层要的是「重新登录」提示）
       if (!fresh || fresh === token) throw error
       return attempt(method, path, { ...opts, token: fresh })
     }
