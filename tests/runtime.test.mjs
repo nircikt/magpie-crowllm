@@ -2277,7 +2277,7 @@ test("checkin：maxSpins=0 是合法值（不转），不被 || 吞成 10（P3-5
   assert.equal(out.left, 5)
 })
 
-test("credstore：陈旧锁抢占后不留 .stale-* 孤儿，���入与释放照常（P3-2 行为回归）", async () => {
+test("credstore：陈旧锁抢占后不留 .stale-* 孤儿，写入与释放照常（P3-2 行为回归）", async () => {
   const dir = mkdtempSync(join(tmpdir(), "crowllm-stale-"))
   try {
     const credPath = join(dir, "creds.json")
@@ -2299,7 +2299,7 @@ test("errors：AUTH_UNAUTHORIZED 大小写不敏感，三处共用 isAuthCode（
   assert.ok(e.unauthorized, "getter 必须走同一个判定")
 })
 
-test("usage：billing 并发读去重 —— 3 并发同���号只打 1 次上游（P3-4 回归）", async () => {
+test("usage：billing 并发读去重 —— 3 并发同账号只打 1 次上游（P3-4 回归）", async () => {
   const { createUsageReader } = await import("../src/usage.mjs")
   let calls = 0
   let holdRelease

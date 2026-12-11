@@ -239,7 +239,7 @@ export function createUsageReader({ fetchImpl = globalThis.fetch, consoleClient,
       const billingInflight = billingPromises.get(who)
       if (billingInflight) {
         // 搭车方：自己的 signal 取消只摘自己的 listener（B7 响应取消），
-        // 绝不写 failedAt —— 发起方的成败由它自己的 promise 记账��一个卡片卸载不该毒化全员（0.3.10）
+        // 绝不写 failedAt —— 发起方的成败由它自己的 promise 记账；一个卡片卸载不该毒化全员（0.3.10）
         const s = options?.signal
         if (!s) return billingInflight
         let off
