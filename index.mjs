@@ -14,6 +14,7 @@ import { apiKeyOf, consoleOf, hasUnsafeChars, isConsoleToken, keyOf, looksLikeKe
 import { createCatalog } from "./src/catalog.mjs"
 import { createConsole } from "./src/console.mjs"
 import { createConsoleSession, isRefreshCookieValue, looksLikeJwt } from "./src/session.mjs"
+import { latestRefresh, saveRefresh } from "./src/credstore.mjs"
 import { createCrewRunner, createCheckinHook, summarize } from "./src/checkin.mjs"
 import { errorResponse } from "./src/errors.mjs"
 import { createRelay } from "./src/relay.mjs"
@@ -41,12 +42,25 @@ export const CrowLLMPlugin = async (input = {}, options = {}) => {
   async function consoleTokenProvider({ credential, force = false } = {}) {
     const cred = String(credential ?? "").trim()
     if (!cred) throw new Error("这个账号没有控制台凭据（只有 sk- key）")
-    if (!sessionRef || sessionCred !== cred) {
-      sessionRef = createConsoleSession({ credential: cred, fetchImpl, base: BASE, log: logger })
-      sessionCred = cred
-      logger(`console session mode: ${sessionRef.mode}`, "debug")
+    // 站点每次刷新都轮换 Cookie 且旧值很快失效：优先用本机记下的最新那枚
+    const effective = isRefreshCookieValue(cred) ? latestRefresh(cred) || cred : cred
+    if (!sessionRef || sessionCred !== effective) {
+      sessionRef = createConsoleSession({
+        credential: effective,
+        fetchImpl,
+        base: BASE,
+        log: logger,
+        persist: isRefreshCookieValue(cred) ? (rotated) => saveRefresh(cred, rotated) : null,
+      })
+      sessionCred = effective
+      logger(`console session mode: ${sessionRef.mode}${effective !== cred ? " (rotated from store)" : ""}`, "debug")
     }
-    return sessionRef.accessToken({ force })
+    const token = await sessionRef.accessToken({ force })
+    // 内存里的那枚可能已经轮换过：下次换会话时用它
+    if (isRefreshCookieValue(cred) && sessionRef.refreshValue && sessionRef.refreshValue !== effective) {
+      sessionCred = sessionRef.refreshValue
+    }
+    return token
   }
 
   const consoleClient = createConsole({ fetchImpl, base: BASE, tokenProvider: consoleTokenProvider })

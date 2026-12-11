@@ -58,6 +58,7 @@ export function createConsoleSession({
   base = BASE,
   now = () => Date.now(),
   log = () => {},
+  persist = null,
 } = {}) {
   let raw = String(credential ?? "").trim()
   let refresh = isRefreshCookieValue(raw) ? raw : ""
@@ -108,6 +109,8 @@ export function createConsoleSession({
     const rotated = cookieOf(res.headers?.getSetCookie?.() ?? res.headers?.get?.("set-cookie") ?? "")
     if (rotated && rotated !== refresh) {
       refresh = rotated
+      // 旧值很快失效，必须把最新那枚留给下一次（跨重启）
+      try { await persist?.(rotated) } catch (error) { log(`could not persist the rotated cookie: ${error?.message ?? error}`, "debug") }
       log("refreshed the console session cookie (rotated)", "debug")
     }
     access = token

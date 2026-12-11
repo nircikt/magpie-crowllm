@@ -8,6 +8,7 @@ import { join } from "node:path"
 import { accountRecord } from "../src/auth.mjs"
 import { createConsoleSession, isRefreshCookieValue } from "../src/session.mjs"
 import { createConsole } from "../src/console.mjs"
+import { latestRefresh, saveRefresh } from "../src/credstore.mjs"
 import { MODEL_ROWS } from "../src/models.generated.mjs"
 
 const json = (body, status = 200, headers = {}) =>
@@ -454,4 +455,31 @@ test("登录校验：刷新 Cookie 方式拒收 sk- key / 15 分钟令牌，收�
   assert.match(String(m3.validate("sk-test-0123456789abcdef0123456789abcdef")), /API key/)
   assert.match(String(m3.validate(jwtOf(1800000000))), /15 分钟/)
   assert.equal(m3.validate("refreshvalue1234567890abcdef"), undefined)
+})
+
+test("credstore：最新轮换 Cookie 落盘、按凭据指纹分组、旧值可读回", () => {
+  const file = join(tmpdir(), `crowllm-cred-${process.pid}-${Date.now()}.json`)
+  assert.equal(latestRefresh("refreshvalue1234567890", file), "", "没存过就是空")
+  saveRefresh("refreshvalue1234567890", "first-value-0000000000", file)
+  saveRefresh("refreshvalue1234567890", "second-value-111111111", file)
+  assert.equal(latestRefresh("refreshvalue1234567890", file), "second-value-111111111", "同一凭据只留最新")
+  saveRefresh("refreshvalue1234567890abcdef", "other-account-22222222", file)
+  assert.equal(latestRefresh("refreshvalue1234567890abcdef", file), "other-account-22222222")
+  assert.equal(latestRefresh("refreshvalue1234567890", file), "second-value-111111111", "不同凭据互不覆盖")
+})
+
+test("session：轮换后的 Cookie 立刻交给 persist（否则重启就掉线）", async () => {
+  const persisted = []
+  const session = createConsoleSession({
+    credential: "firstrefreshvalue000001",
+    fetchImpl: async () => {
+      const exp = Math.floor(Date.now() / 1000) + 900
+      return json({ data: { access_token: jwtOf(exp), access_expires_at: exp } }, 200, {
+        "set-cookie": "new_api_refresh=rotated-abcdef123456; Path=/api/user/auth; HttpOnly",
+      })
+    },
+    persist: async (v) => { persisted.push(v) },
+  })
+  await session.accessToken()
+  assert.deepEqual(persisted, ["rotated-abcdef123456"])
 })
