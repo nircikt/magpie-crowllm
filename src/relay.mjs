@@ -147,6 +147,9 @@ async function sseHandshake(res, signal) {
         if (!line.startsWith("data:")) continue
         const text = line.slice(5).trim()
         if (!text || text === "[DONE]") continue
+        // F3 已知边界：逐行独立 parse，只支持单行 JSON 帧（new-api/OpenAI/Gemini 实测均单行）。
+        // SSE 规范允许把一事件拆成多条 data: 行再拼接；那种形状这里 parse 失败会 continue，
+        // 错误帧被当正文透传。真遇到再按空行聚合事件——当前上游无此形状，不动已验证的握手。
         let payload
         try { payload = JSON.parse(text) } catch { continue }
         if (Array.isArray(payload) && payload[0]?.error) payload = payload[0]
@@ -180,13 +183,19 @@ function binaryWithAbort(res, signal) {
   const reader = res.body.getReader()
   let idleTimer = null
   let onAbort = null
-  const cleanup = () => {
-    if (idleTimer) { clearTimeout(idleTimer); idleTimer = null }
-    if (signal && onAbort) signal.removeEventListener("abort", onAbort)
-  }
+  let abortReject = null
+  // abortPromise 常驻进 pull 的 race：否则首块之后（abort 监听被 cleanup 顺手摘掉）
+  // 宿主 abort 只能等满 120s idle 才落定，且报的是 idle timeout 不是取消（F2）。
+  // 预挂 catch：无 pull 在等时 abort 触发的 rejection 不至于变成 unhandledRejection。
+  const abortPromise = new Promise((_, reject) => { abortReject = reject })
+  abortPromise.catch(() => {})
+  // 每次 pull 只清 idle 计时器；abort 监听的摘除只发生在 settle/cancel/error/abort，
+  // 它要活满整条流的生命周期（对照 streamWithWatchdog 的 onAbort 同款纪律）。
+  const clearIdle = () => { if (idleTimer) { clearTimeout(idleTimer); idleTimer = null } }
+  const detach = () => { if (signal && onAbort) signal.removeEventListener("abort", onAbort) }
   const stream = new ReadableStream({
     start(c) {
-      onAbort = () => { cleanup(); reader.cancel().catch(() => {}); c.error(new Error("aborted")) }
+      onAbort = () => { clearIdle(); detach(); reader.cancel().catch(() => {}); c.error(new Error("aborted")); abortReject(new Error("aborted")) }
       if (signal?.aborted) return onAbort()
       if (signal) signal.addEventListener("abort", onAbort, { once: true })
     },
@@ -195,17 +204,17 @@ function binaryWithAbort(res, signal) {
       const idle = new Promise((_, reject) => { timerReject = reject })
       idleTimer = setTimeout(() => timerReject(new Error("binary idle timeout")), IDLE_TIMEOUT_MS)
       try {
-        const { value, done } = await Promise.race([reader.read(), idle])
-        cleanup()
-        if (done) { c.close(); return }
+        const { value, done } = await Promise.race([reader.read(), idle, abortPromise])
+        clearIdle()
+        if (done) { detach(); c.close(); return }
         c.enqueue(value)
       } catch (error) {
-        cleanup()
+        clearIdle(); detach()
         reader.cancel().catch(() => {})
         c.error(error)
       }
     },
-    cancel(reason) { cleanup(); return reader.cancel(reason) },
+    cancel(reason) { clearIdle(); detach(); return reader.cancel(reason) },
   })
   return new Response(stream, { status: res.status, statusText: res.statusText, headers: cleanHeaders(res.headers) })
 }
@@ -530,7 +539,11 @@ export function createRelay({ fetchImpl, getAuth, tokenOf, getHeaders = () => ({
       if (!boundedJson) return errorResponseOf(transportError(new Error("upstream body timeout")))
       const text = await boundedJson.text().catch(() => "")
       try {
-        const payload = JSON.parse(text)
+        let payload = JSON.parse(text)
+        // Gemini 错误信封是数组 [{"error":{code,message,status}}]：与 sniffBusinessError(:55)/
+        // sseHandshake(:152) 同口径先解首元素。漏了它，流式路由（:streamGenerateContent/?alt=sse）
+        // 上游回 200+JSON 数组错误时被当正文补帧透传成 200 SSE，认证/限流语义全丢（F1）。
+        if (Array.isArray(payload) && payload[0]?.error) payload = payload[0]
         const code = payload?.code ?? payload?.error?.code
         const badCode = code !== undefined && code !== null && !SUCCESS_CODES.has(String(code).toLowerCase())
         if (badCode || payload?.error || payload?.success === false) return errorResponseOf(asApiError(res.status, payload))

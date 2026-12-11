@@ -98,15 +98,27 @@ export function createUsageReader({ fetchImpl = globalThis.fetch, consoleClient,
     return { plan: planName, user: whoOf(auth), windows, actions: ACTIONS }
   }
 
-  async function viaBillingApi(auth) {
+  async function viaBillingApi(auth, signal = null) {
     const key = apiKeyOf(auth)   // 已剔除 Bearer 前缀与不能进 header 的字符
     if (!key) return null
     const ctrl = new AbortController()
-    // 宿主 fetchImpl 可能吞 AbortSignal：race 兜底，别让账单读取永久挂死
+    // 调用方 signal 联动（B7）：此前 billing 端点挂死时 abort 被无视，read 白等满 TIMEOUT_MS。
+    // 先接线再查 .aborted，覆盖「调用方已取消」的竞态窗口。
+    const onOuterAbort = () => ctrl.abort(signal?.reason)
+    if (signal?.aborted) ctrl.abort(signal.reason)
+    else if (signal) signal.addEventListener("abort", onOuterAbort, { once: true })
+    // 宿主 fetchImpl 可能吞 AbortSignal：race 兜底，别让账单读取永久挂死。
+    // guard 要同时对 timer 超时与 ctrl 被 abort（外层 signal 联动/先检）落定——
+    // 只靠 timer 的话，外层 abort 只 abort 了 signal，fetchImpl 吞信号时 race 仍等满超时。
     let timerReject
     const guard = new Promise((_, reject) => { timerReject = reject })
+    const onCtrlAbort = () => timerReject(Object.assign(new Error("billing aborted"), { __aborted: true }))
+    // 不在这里同步调 onCtrlAbort()：signal 已 abort 时 guard 会先于 Promise.race 挂 handler 前
+    // reject → unhandledRejection。已 abort 由下方 `if (ctrl.signal.aborted) throw` 兜底。
+    ctrl.signal.addEventListener("abort", onCtrlAbort, { once: true })
     const timer = setTimeout(() => { ctrl.abort(new Error("billing timeout")); timerReject(new Error("billing timeout")) }, TIMEOUT_MS)
     try {
+      if (ctrl.signal.aborted) throw new Error("billing aborted")
       const res = await Promise.race([
         fetchImpl(`${API_BASE}/dashboard/billing/subscription`, {
           headers: { authorization: `Bearer ${key}`, "user-agent": USER_AGENT, accept: "application/json" },
@@ -135,6 +147,8 @@ export function createUsageReader({ fetchImpl = globalThis.fetch, consoleClient,
       return null
     } finally {
       clearTimeout(timer)
+      ctrl.signal.removeEventListener("abort", onCtrlAbort)
+      if (signal) signal.removeEventListener("abort", onOuterAbort)
     }
   }
 
@@ -221,7 +235,7 @@ export function createUsageReader({ fetchImpl = globalThis.fetch, consoleClient,
           actions: ACTIONS,
         }
       }
-      const billing = await viaBillingApi(auth)
+      const billing = await viaBillingApi(auth, options?.signal ?? null)
       if (billing) {
         billingCache = { at: now, by: who, value: billing, failedAt: 0 }
         return billing

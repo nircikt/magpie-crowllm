@@ -201,7 +201,7 @@ src/console.mjs        控制台 API 客户端（账号 / key / crew）
 src/auth.mjs           凭据形状与打码
 src/usage.mjs          额度窗口与卡片动作
 src/checkin.mjs        Crew 流程 + checkin hook
-src/tools.mjs          6 个工具
+src/tools.mjs          7 个工具（status/free_models/crew_status/crew_daily/quota/model_health/key）
 src/relay.mjs          反代（看门狗 / SSE / 业务码归一）
 src/errors.mjs         错误分类（唯一的错误映射层）
 docs/crowllm-api.md    站点接口与鉴权逆向记录

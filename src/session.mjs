@@ -96,7 +96,6 @@ export function createConsoleSession({
   }
 
   async function mintOnce(cookieValue, { signal } = {}) {
-    const mintedAt = Date.now()   // 铸造时刻：落盘时用来拒绝「先铸后写」的旧值覆盖
     const ctrl = new AbortController()
     const onAbort = () => ctrl.abort(signal?.reason)
     if (signal?.aborted) ctrl.abort(signal.reason)
@@ -139,6 +138,10 @@ export function createConsoleSession({
     const data = payload?.data ?? payload ?? {}
     const token = String(data.access_token ?? data.accessToken ?? "")
     if (!token) throw new ConsoleError(0, "CrowLLM 刷新会话没有返回 access_token")
+    // stamp 取「轮换完成时刻」而非请求起点（B3 残余）：跨进程两枚 mint，先发的那枚
+    // 网络慢/站点排队后处理——它才是活链，但起点 stamp 更小，saveRefresh 的「旧铸拒写」
+    // 守卫会把它拒之门外，盘上留死链。完成时刻与服务端轮换顺序一致，先完成先 stamp。
+    const mintedAt = Date.now()
     // 站点会轮换刷新 Cookie：轮换后必须用新的，否则下一次刷新 401
     const rotated = cookieOf(res.headers?.getSetCookie?.() ?? res.headers?.get?.("set-cookie") ?? "")
     if (rotated && rotated !== cookieValue) {

@@ -96,14 +96,16 @@ export function asApiError(status, payload) {
 
   if (MODEL_ONLY.test(code) || MODEL_ONLY.test(msg))
     return new ApiError(404, CODES.modelUnavailable, msg || "模型不可用")
+  // 欠费/额度：充值才会好，重试无意义 —— 不带 retry-after，宿主立即失败并把文案给用户。
+  // 必须先于 st===401 兜底：401+欠费文案（无认证词）是欠费不是会话失效（F4），
+  // 归 429 noRetry 让宿主把「请充值」文案给用户，而不是当登录过期反复重登。
+  if (st === 402 || CREDIT.test(code) || CREDIT.test(msg))
+    return new ApiError(429, CODES.rateLimited, `额度或余额不足，无法继续调用，请充值后再试（上游原文：${msg || status}）`, { kept: true, noRetry: true })
   // 401 但没有认证信号（Cloudflare/代理 HTML、网关抖动）：保留账号。
   // 真认证失败的文案一定命中 AUTH_FAIL（站点实测两种形状都命中），不靠「有没有文案」猜。
   if (st === 401)
     return new ApiError(401, CODES.sessionExpired, msg || "API key 无效或已停用", { kept: true })
 
-  // 欠费/额度：充值才会好，重试无意义 —— 不带 retry-after，宿主立即失败并把文案给用户
-  if (st === 402 || CREDIT.test(code) || CREDIT.test(msg))
-    return new ApiError(429, CODES.rateLimited, `额度或余额不足，无法继续调用，请充值后再试（上游原文：${msg || status}）`, { kept: true, noRetry: true })
   // 限流：上游免费通道是「每分钟」窗口（实测 5 次突发就连着 429）。retry-after 原样透传 60 秒
   // 会让用户在聊天里干等一分钟，所以砍到 10 秒：更大概率赶上新窗口，赶不上就快速报错。
   if (st === 429) {

@@ -1,5 +1,27 @@
 # CHANGELOG
 
+## 0.3.7 — 2026-12-12
+
+第六轮全面自检（audit6-deep + audit6-live 双会话）。真机回归：0.3.6 四条协议线 / tool_calls 并行 index / plan-gate 503 / 无效 key 401 语义 / 四个修复点全部通过，无插件层性能回归。
+
+### P1
+
+- **relay 流式路由 Gemini 数组错误信封吞成 200 SSE（F1）**：`:streamGenerateContent`/`?alt=sse` 上游回 200+JSON 数组错误 `[{error:{...}}]` 时，wantsSse 分支内联判断没解数组首元素（0.3.3–0.3.6 的解包只修在 errors.asApiError，此分支不走它）→ 认证/限流语义丢失、错误当正文补帧还多发 `[DONE]`。修复：与 sniffBusinessError/sseHandshake 同口径先解首元素。补流式路由数组错误回归（401/429 两形态）。
+
+### P2
+
+- **relay 二进制直通首块后忽略宿主 abort（F2）**：cleanup() 每次 pull 后连 abort 监听一起摘掉，onAbort 只在 start 注册一次；abort 也不在 pull 的 race 里 → 首块后 abort 要等满 120s idle 才落定且报 idle timeout，上游连接泄漏。修复：拆 clearIdle（每 pull 清计时）与 detach（settle/cancel/error/abort 才摘监听），abort 常驻进 race，abortPromise 预挂 catch 防 unhandledRejection。
+- **session mintedAt 取请求起点 → 跨进程慢 mint 倒挂（B3 残余）**：先发的请求网络慢/站点排队后处理才是活链，但起点 stamp 更小，saveRefresh「旧铸拒写」守卫把它拒之门外，盘上留死链（0.3.6 的 >= 守卫只解决同毫秒撞 stamp，未解决此倒挂，探针实证）。修复：mintedAt 改取「轮换完成时刻」（token 确认后），与服务端轮换顺序一致。
+- **usage viaBillingApi 不接收调用方 signal（B7）**：sk- 账号账单端点挂死时 abort 被无视，read 白等满 15s。修复：signal 联动 ctrl，guard 同时监听 timer 超时与 ctrl abort；已 abort 由前置检查兜底避免 unhandledRejection。
+
+### P3
+
+- **errors 401+欠费文案归会话失效（F4）**：st===401 兜底先于 CREDIT 判断，401+欠费文案（无认证词）被当 session_expired 而非 429 noRetry。修复：CREDIT 判断提前到 401 兜底之前。
+- **文档工具数漂移（F5）**：README:204 与 index 头注写 6 个工具，实际 7 个（含 model_health）。同步为 7。
+- **F3 已知边界（文档化，未改）**：sseHandshake 逐行独立 parse 只支持单行 JSON 帧；SSE 多行 data: 拼接形状会漏判错误帧。new-api/OpenAI/Gemini 实测均单行，真遇到再按空行聚合——不动已验证的握手路径。
+
+测试 133 → 140（新增 F1×2 / F2 / B3 / F4 / B7×2 共 7 条回归）。
+
 ## 0.3.6 — 2026-12-11
 
 第五轮全量审计（audit5-deep + audit5-regress 双会话交叉验证）。133 项回归测试全绿。

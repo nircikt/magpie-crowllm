@@ -6,7 +6,7 @@
 //   · 额度：钱包 + 赠金 + 订阅（控制台令牌），只有 key 时退回 /v1 账单兼容端点
 //   · 签到：Crew 每日免费转盘 + 里程碑 + 转帖（站点已关闭传统签到，活动才是真身）
 //   · 卡片动作：领今日奖励 / 转一次 / 打开 Crew
-//   · 工具：status / free_models / crew_status / crew_daily / quota / key
+//   · 工具：status / free_models / crew_status / crew_daily / quota / model_health / key
 
 import { API_BASE, BASE, ICON, PROVIDER, PROVIDER_NAME, QUOTA_PER_UNIT, SDK, USER_AGENT, VERSION, modelsForConfig, modelsForProvider } from "./src/provider.mjs"
 import { apiKeyOf, consoleOf, hasUnsafeChars, isConsoleToken, keyOf, looksLikeKey, whoOf } from "./src/auth.mjs"

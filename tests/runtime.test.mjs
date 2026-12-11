@@ -1961,3 +1961,105 @@ test("catalog：enable_groups 空的行在指定分组时隐藏（无分组=任�
   assert.ok(!ids.includes("no-groups"), "空 groups 行不许出现在 free 目录")
   assert.ok(ids.includes("free-m"))
 })
+
+test("usage：sk- 账单读取联动调用方 signal —— abort 后立刻落定，不白等满 15s（B7 回归）", async () => {
+  const { createUsageReader } = await import("../src/usage.mjs")
+  // fetchImpl 吞 AbortSignal（模拟宿主包装）：永不 resolve，只有 race 兜底能救
+  const reader = createUsageReader({ consoleClient: {}, fetchImpl: () => new Promise(() => {}) })
+  const auth = { key: "sk-test-0123456789abcdef0123456789abcdef" }
+  const ac = new AbortController()
+  setTimeout(() => ac.abort(), 50)
+  const t0 = Date.now()
+  const out = await reader.read(async () => auth, "crowllm", { signal: ac.signal })
+  const ms = Date.now() - t0
+  assert.ok(ms < 3000, `abort 后应快速落定，实测 ${ms}ms（此前要等满 TIMEOUT_MS）`)
+  assert.ok(out.windows.length === 0 || out.error, "取消的读取不许编造余额")
+})
+
+test("usage：sk- 账单读取在已 abort 的 signal 下立即失败，不发请求（B7 预取消竞态）", async () => {
+  const { createUsageReader } = await import("../src/usage.mjs")
+  let calls = 0
+  const reader = createUsageReader({ consoleClient: {}, fetchImpl: async () => { calls++; return json({ hard_limit_usd: 1 }) } })
+  const auth = { key: "sk-test-0123456789abcdef0123456789abcdef" }
+  const ac = new AbortController(); ac.abort()
+  const out = await reader.read(async () => auth, "crowllm", { signal: ac.signal })
+  assert.equal(calls, 0, "已取消的调用不该发出网络请求")
+  assert.ok(out.error, "应返回错误提示而非假数据")
+})
+
+test("relay：流式路由 + 200 JSON Gemini 数组错误信封不吞成 200 SSE（F1 回归）", async () => {
+  const { createRelay } = await import("../src/relay.mjs")
+  const relay = createRelay({
+    fetchImpl: async () => json([{ error: { code: 401, message: "This API key is not valid", status: "UNAUTHENTICATED" } }]),
+    getAuth: async () => ({}), tokenOf: () => "sk-test",
+  })
+  const res = await relay("https://crowllm.com/v1beta/models/g:streamGenerateContent?alt=sse", { method: "POST", body: "{}" })
+  assert.ok(res.status >= 400, `流式路由的数组错误被吞成 ${res.status}`)
+  assert.equal(res.status, 401)
+})
+
+test("relay：流式路由 + 200 JSON 数组限流信封归 429（F1 回归·限流形态）", async () => {
+  const { createRelay } = await import("../src/relay.mjs")
+  const relay = createRelay({
+    fetchImpl: async () => json([{ error: { code: 429, message: "Resource has been exhausted", status: "RESOURCE_EXHAUSTED" } }]),
+    getAuth: async () => ({}), tokenOf: () => "sk-test",
+  })
+  const res = await relay("https://crowllm.com/v1beta/models/g:streamGenerateContent?alt=sse", { method: "POST", body: "{}" })
+  assert.equal(res.status, 429)
+})
+
+test("relay：二进制直通首块后宿主 abort —— 上游 cancel + 快速落定，不等满 idle（F2 回归）", async () => {
+  let cancelled = 0
+  const upstream = new ReadableStream({
+    pull(c) { c.enqueue(new Uint8Array([1])) },
+    cancel() { cancelled = 1 },
+  })
+  const ac = new AbortController()
+  const relay = relayWith(async () => new Response(upstream, { status: 200, headers: { "content-type": "image/png" } }))
+  const res = await relay("https://crowllm.com/v1/images/generations", { method: "POST", body: "{}", signal: ac.signal })
+  const reader = res.body.getReader()
+  const first = await reader.read()
+  assert.ok(first.value, "首块正常读到")
+  ac.abort()
+  const t0 = Date.now()
+  let err = null
+  try { await reader.read() } catch (e) { err = e }
+  const ms = Date.now() - t0
+  assert.ok(err, "abort 后再读应报错（stream error），不是永久挂起")
+  assert.ok(ms < 3000, `应快速落定而非等满 idle 超时，实测 ${ms}ms`)
+  assert.equal(cancelled, 1, "上游 reader 必须被 cancel，连接不许泄漏")
+})
+
+test("session：跨进程慢 mint 倒挂 —— mintedAt 取完成时刻，后完成的活链不被先完成的死链压住（B3 残余回归）", async () => {
+  const { mkdtempSync } = await import("node:fs")
+  const { latestEntry } = await import("../src/credstore.mjs")
+  const dir = mkdtempSync(join(tmpdir(), "crowllm-b3-"))
+  const credPath = join(dir, "session.json")
+  const cred = "refreshB3cookie0000"
+  const mk = (cookie) => {
+    const exp = Math.floor(Date.now() / 1000) + 900
+    return json({ data: { access_token: jwtOf(exp), access_expires_at: exp } }, 200, {
+      "set-cookie": `new_api_refresh=${cookie}; Path=/api/user/auth; HttpOnly`,
+    })
+  }
+  const sessionA = createConsoleSession({ credential: cred, credPath, fetchImpl: () => new Promise((r) => setTimeout(() => r(mk("cookieAlive000000")), 250)) })
+  const sessionB = createConsoleSession({ credential: cred, credPath, fetchImpl: () => new Promise((r) => setTimeout(() => r(mk("cookieDead0000000")), 20)) })
+  const pa = sessionA.accessToken()   // A 先发、慢完成（站点后处理 → 它的 cookie 才是活链）
+  await new Promise((r) => setTimeout(r, 30))
+  const pb = sessionB.accessToken()   // B 后发、快完成（死链）
+  await Promise.all([pa, pb])
+  const disk = latestEntry(cred, credPath)
+  assert.equal(disk.refresh, "cookieAlive000000", `盘上必须是后完成的活链（起点 stamp 旧实现会留死链，实测 ${disk.refresh}）`)
+})
+
+test("errors：401 + 欠费文案（无认证词）归 429 noRetry，不是会话失效（F4 回归）", async () => {
+  const { asApiError } = await import("../src/errors.mjs")
+  const e = asApiError(401, { message: "insufficient_balance: please recharge before continuing" })
+  assert.equal(e.status, 429)
+  assert.equal(e.noRetry, true, "欠费充值才会好，宿主不该重试/重登")
+  assert.equal(e.kept, true)
+  // 对照：401 无文案仍归会话失效 kept
+  const plain = asApiError(401, {})
+  assert.equal(plain.status, 401)
+  assert.equal(plain.kept, true)
+})
