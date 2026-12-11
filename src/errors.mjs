@@ -35,7 +35,11 @@ export function errorResponse(status, code, message, headers = {}) {
 }
 
 // 厂商「模型级」错误 —— 命中即 404，只搁置该模型，绝不动账号
-const MODEL_ONLY = /model_not_found|model_not_support|unsupported_model|no available channel|模型不存在|模型不支持|model is not available|not available for (?:this|your) (?:group|plan)|无可用渠道/i
+// 注意：容量/排队类文案（no available channel / overloaded / 繁忙）**不是**模型下线，
+// 它们是可重试的上游过载，归 CAPACITY → 503（A8）
+const MODEL_ONLY = /model_not_found|model_not_support|unsupported_model|模型不存在|模型不支持|model is not available|not available for (?:this|your) (?:group|plan)|no such model/i
+// 上游过载/容量不足：可重试，不搁置模型、不动账号
+const CAPACITY = /no available channel|无可用渠道|overloaded|system busy|too many requests|capacity|繁忙|排队|service unavailable/i
 // 真正的账号级认证失败 —— 必须精确，且通常来自鉴权检查
 const AUTH_FAIL = /api key is not valid|invalid[_ ]?api[_ ]?key|invalid_token|invalid_grant|AUTH_UNAUTHORIZED|token已失效|登录已过期|sign in again/i
 // 欠费/额度 —— 转 429 让宿主换号（文案命中 credit 类词）
@@ -54,13 +58,19 @@ export function asApiError(status, payload) {
   const authSaid = AUTH_FAIL.test(code) || AUTH_FAIL.test(msg)
   if (authSaid && (status === 401 || status === 429 || status === 403))
     return new ApiError(401, CODES.sessionExpired, msg || "API key 无效或已停用")
-  if (status === 401 && code === "")
-    return new ApiError(401, CODES.sessionExpired, msg || "API key 无效或已停用")
+  // 401 但文案里没有任何认证信号（Cloudflare/代理的 HTML 401、网关抖动）→ 保留账号
+  if (status === 401)
+    return new ApiError(401, CODES.sessionExpired, msg || "API key 无效或已停用", { kept: !msg })
 
+  // 上游过载：503 可重试，绝不判账号/模型
+  if (CAPACITY.test(code) || CAPACITY.test(msg))
+    return new ApiError(503, CODES.upstream, msg || "上游繁忙，请稍后重试", { kept: true })
+
+  // 欠费/额度：429 + 明确的双命中文案（credit + broke），网关才不会指数重试
   if (status === 402 || CREDIT.test(code) || CREDIT.test(msg))
-    return new ApiError(429, CODES.rateLimited, msg || "余额或额度不足", { retryAfter: 1 })
+    return new ApiError(429, CODES.rateLimited, `额度或余额不足，无法继续调用，请充值后再试（上游原文：${msg || status}）`, { retryAfter: 60 })
   if (status === 429)
-    return new ApiError(429, CODES.rateLimited, msg || "限流", { retryAfter: 1 })
+    return new ApiError(429, CODES.rateLimited, msg || "上游限流，请稍后重试", { retryAfter: 60 })
 
   if (status >= 500) return new ApiError(status, CODES.upstream, msg || "上游错误")
   return new ApiError(status || 502, code || CODES.invalidRequest, msg || "请求失败")
@@ -68,7 +78,10 @@ export function asApiError(status, payload) {
 
 // 把 ApiError 转成 Response（429 自动带 retry-after）
 export function errorResponseOf(error) {
-  const headers = error.retryAfter ? { "retry-after": String(error.retryAfter) } : {}
+  const headers = {}
+  if (error.retryAfter) headers["retry-after"] = String(error.retryAfter)
+  // kept = 「别把这个账号标成退出登录」（A5）；宿主的兼容写法是响应头
+  if (error.kept) headers["x-magpie-sign-in"] = "kept"
   return errorResponse(error.status, error.code, error.message, headers)
 }
 

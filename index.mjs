@@ -7,26 +7,25 @@
 //   · 签到：Crew 每日免费转盘 + 里程碑 + 转帖（站点已关闭传统签到，活动才是真身）
 //   · 卡片动作：领今日奖励 / 转一次 / 打开 Crew
 //   · 工具：status / free_models / crew_status / crew_daily / quota / key
-import { createRequire } from "node:module"
 
-import { API_BASE, BASE, ICON, PROVIDER, PROVIDER_NAME, SDK, modelsForConfig, modelsForProvider } from "./src/provider.mjs"
+import { API_BASE, BASE, ICON, PROVIDER, PROVIDER_NAME, QUOTA_PER_UNIT, SDK, USER_AGENT, VERSION, modelsForConfig, modelsForProvider } from "./src/provider.mjs"
 import { apiKeyOf, consoleOf, hasUnsafeChars, isConsoleToken, keyOf, looksLikeKey, whoOf } from "./src/auth.mjs"
 import { createCatalog } from "./src/catalog.mjs"
 import { createConsole } from "./src/console.mjs"
 import { createConsoleSession, isRefreshCookieValue, looksLikeJwt } from "./src/session.mjs"
-import { latestRefresh, saveRefresh } from "./src/credstore.mjs"
+import { latestDerivedKey, latestRefresh, saveDerivedKey } from "./src/credstore.mjs"
 import { createCrewRunner, createCheckinHook, summarize } from "./src/checkin.mjs"
 import { errorResponse } from "./src/errors.mjs"
 import { createRelay } from "./src/relay.mjs"
 import { createTools } from "./src/tools.mjs"
 import { createUsageReader } from "./src/usage.mjs"
 
-const VERSION = createRequire(import.meta.url)("./package.json").version
-const USER_AGENT = `magpie-crowllm/${VERSION}`
 const KEY_NAME = "magpie"
 
 export const CrowLLMPlugin = async (input = {}, options = {}) => {
   const fetchImpl = typeof options?.fetch === "function" ? options.fetch : globalThis.fetch
+  // 凭据/会话落盘位置（测试可注入，生产用默认 ~/.config/magpie/crowllm-session.json）
+  const credPath = options?.credPath
   const logger = (message, level = "info") => {
     try {
       input?.client?.app?.log?.({ service: "crowllm", level, message })
@@ -42,18 +41,19 @@ export const CrowLLMPlugin = async (input = {}, options = {}) => {
   async function consoleTokenProvider({ credential, force = false } = {}) {
     const cred = String(credential ?? "").trim()
     if (!cred) throw new Error("这个账号没有控制台凭据（只有 sk- key）")
-    // 站点每次刷新都轮换 Cookie 且旧值很快失效：优先用本机记下的最新那枚
-    const effective = isRefreshCookieValue(cred) ? latestRefresh(cred) || cred : cred
+    // 站点每次刷新都轮换 Cookie 且旧值很快失效：session 自己会优先用本机记下的最新那枚
+    const stored = isRefreshCookieValue(cred) ? latestRefresh(cred, credPath) : ""
+    const effective = stored || cred
     if (!sessionRef || sessionCred !== effective) {
       sessionRef = createConsoleSession({
-        credential: effective,
+        credential: cred,
         fetchImpl,
         base: BASE,
         log: logger,
-        persist: isRefreshCookieValue(cred) ? (rotated) => saveRefresh(cred, rotated) : null,
+        credPath,
       })
-      sessionCred = effective
-      logger(`console session mode: ${sessionRef.mode}${effective !== cred ? " (rotated from store)" : ""}`, "debug")
+      sessionCred = sessionRef.refreshValue || effective
+      logger(`console session mode: ${sessionRef.mode}${stored ? " (rotated from store)" : ""}`, "debug")
     }
     const token = await sessionRef.accessToken({ force })
     // 内存里的那枚可能已经轮换过：下次换会话时用它
@@ -72,8 +72,25 @@ export const CrowLLMPlugin = async (input = {}, options = {}) => {
     fetchImpl,
     getAuth: async () => authOrNull(),
     tokenOf: keyOf,
-    getHeaders: () => ({ "user-agent": USER_AGENT, accept: "application/json" }),
+    getHeaders: () => ({ "user-agent": USER_AGENT }),
   })
+
+  // quota_per_unit 现在硬编码在 provider.mjs（站点 /api/status 是权威源且匿名可读）。
+  // 站点一改单位，所有美元数字会静默错——所以启动后对一次，不一致就在日志里喊出来。
+  let unitChecked = false
+  async function verifyQuotaUnit() {
+    if (unitChecked) return
+    unitChecked = true
+    try {
+      const res = await fetchImpl(`${BASE}/api/status`, { headers: { "user-agent": USER_AGENT, accept: "application/json" } })
+      if (!res.ok) return
+      const body = await res.json().catch(() => null)
+      const unit = Number(body?.data?.quota_per_unit ?? NaN)
+      if (Number.isFinite(unit) && unit > 0 && unit !== QUOTA_PER_UNIT) {
+        logger(`⚠ site quota_per_unit is ${unit}, plugin uses ${QUOTA_PER_UNIT}: 美元换算会偏 ${(QUOTA_PER_UNIT / unit).toFixed(3)}×，请更新 provider.mjs`, "warn")
+      }
+    } catch { /* 站点不可达时无所谓 */ }
+  }
 
   // 「控制台令牌」登录方式把令牌存成账号 key，真正的 sk- key 第一次用到时才换（同进程内缓存）
   const derivedKeys = new Map()
@@ -83,10 +100,22 @@ export const CrowLLMPlugin = async (input = {}, options = {}) => {
     const token = consoleOf(auth)
     if (!token) return ""
     if (derivedKeys.has(token)) return derivedKeys.get(token)
-    const made = await consoleClient.ensureKey({ token, name: KEY_NAME })
-    derivedKeys.set(token, made.key)
-    logger(`swapped a console token for ${made.created ? "a new" : "an existing"} sk- key`, "debug")
-    return made.key
+    // 盘上留着一份之前换出来的 sk- key：控制台过期时聊天不能跟着挂
+    const saved = latestDerivedKey(token, credPath)
+    try {
+      const made = await consoleClient.ensureKey({ token, name: KEY_NAME })
+      derivedKeys.set(token, made.key)
+      saveDerivedKey(token, made.key, credPath)
+      logger(`swapped a console token for ${made.created ? "a new" : "an existing"} sk- key`, "debug")
+      return made.key
+    } catch (error) {
+      if (saved) {
+        derivedKeys.set(token, saved)
+        logger(`console unavailable (${error?.status ?? "?"}): falling back to the saved sk- key`, "debug")
+        return saved
+      }
+      throw error
+    }
   }
 
   // loader 与工具共用：拿当前账号（宿主保证在账号作用域里）
@@ -168,10 +197,20 @@ export const CrowLLMPlugin = async (input = {}, options = {}) => {
         try {
           key = await resolveApiKey(auth)
         } catch (error) {
-          const why = error?.status === 401
-            ? "CrowLLM 控制台令牌已过期：重新登录一次（或用 sk- API key 登录）"
-            : `CrowLLM 换 key 失败：${error?.message ?? error}`
-          return { ...base, apiKey: "sign-in-required", fetch: () => errorResponse(401, "sign_in_required", why) }
+          // 只有真 401 才是「账号需要重新登录」；网络断/5xx/超时不能连坐整个账号（A5）
+          if (error?.status === 401) {
+            return {
+              ...base,
+              apiKey: "sign-in-required",
+              fetch: () => errorResponse(401, "sign_in_required", "CrowLLM 控制台会话已过期：重新登录一次（「刷新 Cookie」方式可长期自动续期），或用 sk- API key 登录"),
+            }
+          }
+          const why = `CrowLLM 控制台暂时不可达：${error?.message ?? error}。sk- key 本身没坏，稍后重试即可（账号不会被标成退出登录）`
+          return {
+            ...base,
+            apiKey: "console-unreachable",
+            fetch: () => errorResponse(503, "upstream_error", why, { "x-magpie-sign-in": "kept" }),
+          }
         }
         if (!key) {
           const stored = keyOf(auth)
@@ -183,6 +222,7 @@ export const CrowLLMPlugin = async (input = {}, options = {}) => {
         return { ...base, apiKey: key, fetch: (input, init) => relay(input, init, key) }
       },
       async usage(getAuth, provider, opts = {}) {
+        verifyQuotaUnit().catch(() => {})
         return usageReader.read(getAuth, provider, opts)
       },
 

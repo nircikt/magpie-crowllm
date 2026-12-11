@@ -11,11 +11,12 @@
 //   <JWT>           → 直接当 access_token 用，过期就没救（用户手动贴的那种）
 //   <其它串>        → 当作刷新 Cookie，按需换新 access_token，付 Set-Cookie 轮换
 import { ConsoleError } from "./errors.mjs"
+import { latestRefresh, saveRefresh } from "./credstore.mjs"
 
 const BASE = "https://crowllm.com"
 const REFRESH_PATH = "/api/user/auth/refresh"
 const REFRESH_COOKIE = "new_api_refresh"
-const UA = "magpie-crowllm/0.1.5"
+import { USER_AGENT as UA } from "./provider.mjs"
 // 提前 2 分钟换新，避免请求正好跨过过期点
 const LEAD_MS = 120_000
 const TIMEOUT_MS = 20_000
@@ -39,8 +40,8 @@ export function jwtExpiryMs(token) {
 export function isRefreshCookieValue(v) {
   const s = String(v ?? "").trim()
   if (!s || /^sk-/i.test(s) || looksLikeJwt(s)) return false
-  // Cookie 值：可打印 ASCII、无空格；站点实测形如 32~64 位 URL-safe 串
-  return s.length >= 16 && /^[\x21-\x7e]+$/.test(s)
+  // Cookie 值：站点实测是 URL-safe 串。分号/逗号/等号会拼出多条 Cookie，一律不收
+  return s.length >= 16 && /^[A-Za-z0-9._~-]+$/.test(s)
 }
 
 function cookieOf(setCookie, name = REFRESH_COOKIE) {
@@ -59,16 +60,28 @@ export function createConsoleSession({
   now = () => Date.now(),
   log = () => {},
   persist = null,
+  credPath = undefined,
 } = {}) {
   let raw = String(credential ?? "").trim()
-  let refresh = isRefreshCookieValue(raw) ? raw : ""
+  // 站点会把还没轮换的旧值作废：只要本机记过更新的一枚，就用它
+  let refresh = isRefreshCookieValue(raw) ? latestRefresh(raw, credPath) || raw : ""
   let access = looksLikeJwt(raw) ? raw : ""
   let expiresAt = access ? jwtExpiryMs(access) : 0
   let inflight = null
 
   const expired = (at = expiresAt) => (at > 0 ? at - LEAD_MS <= now() : true)
 
-  async function mint({ signal } = {}) {
+  // 一次刷新 = 一次轮换：一定要落盘，不管调用方是谁
+  const persistRotated = async (value) => {
+    try {
+      if (persist) await persist(value)
+      else saveRefresh(raw, value, credPath)
+    } catch (error) {
+      log(`could not persist the rotated cookie: ${error?.message ?? error}`, "debug")
+    }
+  }
+
+  async function mintOnce(cookieValue, { signal } = {}) {
     const ctrl = new AbortController()
     const onAbort = () => ctrl.abort(signal?.reason)
     if (signal?.aborted) ctrl.abort(signal.reason)
@@ -84,7 +97,7 @@ export function createConsoleSession({
           "user-agent": UA,
           origin: base,
           referer: `${base}/`,
-          cookie: REFRESH_COOKIE + "=" + refresh,
+          cookie: REFRESH_COOKIE + "=" + cookieValue,
         },
         body: "{}",
         signal: ctrl.signal,
@@ -107,16 +120,34 @@ export function createConsoleSession({
     if (!token) throw new ConsoleError(0, "CrowLLM 刷新会话没有返回 access_token")
     // 站点会轮换刷新 Cookie：轮换后必须用新的，否则下一次刷新 401
     const rotated = cookieOf(res.headers?.getSetCookie?.() ?? res.headers?.get?.("set-cookie") ?? "")
-    if (rotated && rotated !== refresh) {
+    if (rotated && rotated !== cookieValue) {
       refresh = rotated
-      // 旧值很快失效，必须把最新那枚留给下一次（跨重启）
-      try { await persist?.(rotated) } catch (error) { log(`could not persist the rotated cookie: ${error?.message ?? error}`, "debug") }
+      // 旧值很快失效，必须把最新那枚留给下一次（跨重启、跨进程）
+      await persistRotated(rotated)
       log("refreshed the console session cookie (rotated)", "debug")
+    } else {
+      refresh = cookieValue
     }
     access = token
     expiresAt = Number(data.access_expires_at ?? 0) * 1000 || jwtExpiryMs(token)
     log(`minted a console access token (valid ${Math.max(0, Math.round((expiresAt - now()) / 1000))}s)`, "debug")
     return access
+  }
+
+  // 先试最新的（可能来自 credstore），401 再试账号原件（可能还在宽限期）
+  async function mint({ signal } = {}) {
+    const candidates = [refresh, raw].filter((v, i, arr) => v && arr.indexOf(v) === i)
+    let last
+    for (const candidate of candidates) {
+      try {
+        return await mintOnce(candidate, { signal })
+      } catch (error) {
+        last = error
+        if (error?.status !== 401) throw error
+        if (candidate !== candidates.at(-1)) log("stored refresh cookie was rejected; falling back to the account's own value", "debug")
+      }
+    }
+    throw last
   }
 
   // accessToken：拿一个还活着的 access_token；force 用于 401 后重试一次

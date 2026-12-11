@@ -3,10 +3,12 @@
 // 额度铁律：厂商报了 used 就原样给；厂商没报就省略 used（绝不填 0），改用 balance/display。
 // 单位：/api/status 的 quota_per_unit=500000（1 美元 = 500000 quota，实测）
 import { apiKeyOf, consoleOf, keyOf, whoOf } from "./auth.mjs"
-import { QUOTA_PER_UNIT, API_BASE } from "./provider.mjs"
+import { QUOTA_PER_UNIT, API_BASE, USER_AGENT } from "./provider.mjs"
 
 const TIMEOUT_MS = 15_000
-const USER_AGENT = "magpie-crowllm/0.1.0"
+// 额度读取缓存（§P4.1/§P4.3）：成功 60s、失败 5s。宿主会频繁拉卡片，别每次都真打两个上游接口
+const OK_TTL = 60_000
+const FAIL_TTL = 5_000
 
 export const usd = (quota) => (Number(quota) || 0) / QUOTA_PER_UNIT
 export const money = (v) => {
@@ -76,7 +78,7 @@ export function createUsageReader({ fetchImpl = globalThis.fetch, consoleClient,
   }
 
   async function viaBillingApi(auth) {
-    const key = keyOf(auth)
+    const key = apiKeyOf(auth)   // 已剔除 Bearer 前缀与不能进 header 的字符
     if (!key) return null
     const ctrl = new AbortController()
     const timer = setTimeout(() => ctrl.abort(new Error("billing timeout")), TIMEOUT_MS)
@@ -120,26 +122,51 @@ export function createUsageReader({ fetchImpl = globalThis.fetch, consoleClient,
     }
   }
 
+  let cachedAt = 0
+  let cachedBy = ""
+  let cachedValue = null
+  let failedAt = 0
+
   return {
     async read(getAuth, _provider, options = {}) {
       const auth = await getAuth()
       if (consoleOf(auth)) {
+        const who = whoOf(auth)
+        const now = Date.now()
+        if (cachedValue && cachedBy === who && now - cachedAt < OK_TTL) return cachedValue
+        // 刚失败过：别再打站点（但 401 必须立刻反映）
+        if (cachedValue && cachedBy === who && failedAt && now - failedAt < FAIL_TTL) return cachedValue
         try {
-          return await viaConsole(auth, options)
+          const value = await viaConsole(auth, options)
+          cachedValue = value
+          cachedAt = now
+          cachedBy = who
+          failedAt = 0
+          return value
         } catch (error) {
+          if (error?.status !== 401) failedAt = now
           if (error?.status === 401) {
             // 控制台令牌过期 ≠ sk- key 失效：保留账号，只提示重新贴令牌
             return {
               plan: "",
               user: whoOf(auth),
               windows: [],
-              error: "控制台令牌已过期：sk- key 仍可用；在 magpie 里用「控制台令牌」方式再登录一次即可恢复额度与签到",
+              error: "控制台会话已过期：sk- key 仍可用（聊天不受影响）。在 magpie 里重新登录一次「刷新 Cookie」方式即可恢复额度与签到（15 分钟的令牌会反复过期，别用那个）",
               signIn: "kept",
               actions: ACTIONS,
             }
           }
           log(`usage console failed: ${error?.message ?? error}`)
-          return { plan: "", user: whoOf(auth), windows: [], error: String(error?.message ?? error), actions: ACTIONS }
+          // 网络/5xx：保留上次窗口，别把卡片清空，也别判账号掉线
+          const why = String(error?.message ?? error)
+          return {
+            plan: cachedValue?.plan ?? "",
+            user: whoOf(auth),
+            windows: cachedValue?.windows ?? [],
+            error: `CrowLLM 控制台暂时不可达（${why}）：下面可能是上次的数据`,
+            signIn: "kept",
+            actions: ACTIONS,
+          }
         }
       }
       // 账号里的 key 本身不成立（粘进中文/换行之类）时别把话说成「只有 sk- key」

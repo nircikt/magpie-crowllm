@@ -2,13 +2,14 @@
 import test from "node:test"
 import assert from "node:assert/strict"
 import { CrowLLMPlugin } from "../index.mjs"
+import { createRelay } from "../src/relay.mjs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 
 import { accountRecord } from "../src/auth.mjs"
 import { createConsoleSession, isRefreshCookieValue } from "../src/session.mjs"
 import { createConsole } from "../src/console.mjs"
-import { latestRefresh, saveRefresh } from "../src/credstore.mjs"
+import { latestDerivedKey, latestRefresh, saveDerivedKey, saveRefresh } from "../src/credstore.mjs"
 import { MODEL_ROWS } from "../src/models.generated.mjs"
 
 const json = (body, status = 200, headers = {}) =>
@@ -184,7 +185,7 @@ test("usage：控制台令牌 401 → signIn kept（sk- key 不该被杀）", as
   const plugin = await CrowLLMPlugin({}, { fetch: fetchImpl })
   const u = await plugin.auth.usage(async () => authConsole(), {}, {})
   assert.equal(u.signIn, "kept")
-  assert.match(u.error, /控制台令牌已过期/)
+  assert.match(u.error, /控制台会话已过期/)
 })
 
 test("usage：只有 sk- key 且账单端点不可用 → 明确提示需要控制台令牌", async () => {
@@ -357,8 +358,12 @@ test("回归：中英混排的坏 key 不许被「剥掉中文接着用」（它
 test("session：刷新 Cookie 换出 access_token，并缓存到快过期", async () => {
   const calls = []
   const exp = Math.floor(Date.now() / 1000) + 3600
+  const credPath = join(tmpdir(), `crowllm-sess-${process.pid}-a.json`)
   const session = createConsoleSession({
     credential: "refreshvalue1234567890abcdef",
+    credPath,
+    credPath,
+    credPath,
     fetchImpl: async (url, init) => {
       calls.push({ url, headers: init.headers, body: init.body })
       return json({ data: { access_token: jwtOf(exp), access_expires_at: exp } })
@@ -380,6 +385,7 @@ test("session：快过期时自动换新，且吃下轮换后的 Cookie", async 
   let n = 0
   const session = createConsoleSession({
     credential: "firstrefreshvalue000001",
+    credPath: join(tmpdir(), `crowllm-sess-${process.pid}-b.json`),
     now: () => clock,
     fetchImpl: async (url, init) => {
       sent.push(init.headers.cookie)
@@ -404,6 +410,7 @@ test("session：JWT 凭据不刷新，过期后才报 401", async () => {
   let clock = 1_700_000_000_000
   const session = createConsoleSession({
     credential: jwtOf(Math.floor(clock / 1000) + 900),
+    credPath: join(tmpdir(), `crowllm-sess-${process.pid}-d.json`),
     now: () => clock,
     fetchImpl: async () => { throw new Error("不该发刷新请求") },
   })
@@ -472,6 +479,7 @@ test("session：轮换后的 Cookie 立刻交给 persist（否则重启就掉线
   const persisted = []
   const session = createConsoleSession({
     credential: "firstrefreshvalue000001",
+    credPath: join(tmpdir(), `crowllm-sess-${process.pid}-c.json`),
     fetchImpl: async () => {
       const exp = Math.floor(Date.now() / 1000) + 900
       return json({ data: { access_token: jwtOf(exp), access_expires_at: exp } }, 200, {
@@ -482,4 +490,127 @@ test("session：轮换后的 Cookie 立刻交给 persist（否则重启就掉线
   })
   await session.accessToken()
   assert.deepEqual(persisted, ["rotated-abcdef123456"])
+})
+
+test("session：credstore 里那枚被别的进程用旧（401）时，回退账号原件再试一次", async () => {
+  const credPath = join(tmpdir(), `crowllm-sess-${process.pid}-f.json`)
+  const original = "original-cookie-0123456789"
+  const stored = "stale-stored-cookie-98765"
+  saveRefresh(original, stored, credPath)
+  const tried = []
+  const exp = Math.floor(Date.now() / 1000) + 900
+  const session = createConsoleSession({
+    credential: original,
+    credPath,
+    fetchImpl: async (url, init) => {
+      const used = String(init.headers.cookie).replace("new_api_refresh=", "")
+      tried.push(used)
+      if (used === stored) return json({ code: "AUTH_UNAUTHORIZED", message: "Unauthorized", success: false }, 401)
+      return json({ data: { access_token: jwtOf(exp), access_expires_at: exp } }, 200, {
+        "set-cookie": "new_api_refresh=fresh-after-fallback-123; Path=/api/user/auth",
+      })
+    },
+  })
+  const token = await session.accessToken()
+  assert.ok(token)
+  assert.deepEqual(tried, [stored, original], "必须先试 store 里的，再回退原件")
+  assert.equal(latestRefresh(original, credPath), "fresh-after-fallback-123", "回退成功后要把新 Cookie 落盘")
+})
+
+test("credstore：同一账号里刷新 Cookie 与换出的 sk- key 并存互不覆盖", () => {
+  const file = join(tmpdir(), `crowllm-cred2-${process.pid}-${Date.now()}.json`)
+  saveRefresh("refreshvalue1234567890", "cookie-aaa-111111111", file)
+  saveDerivedKey("refreshvalue1234567890", "sk-derived-key-123456", file)
+  assert.equal(latestRefresh("refreshvalue1234567890", file), "cookie-aaa-111111111")
+  assert.equal(latestDerivedKey("refreshvalue1234567890", file), "sk-derived-key-123456")
+  saveRefresh("refreshvalue1234567890", "cookie-bbb-222222222", file)
+  assert.equal(latestDerivedKey("refreshvalue1234567890", file), "sk-derived-key-123456", "轮换 Cookie 不能把 key 冲掉")
+  assert.equal(saveDerivedKey("refreshvalue1234567890", "not-a-key", file), undefined)
+  assert.equal(latestDerivedKey("refreshvalue1234567890", file), "sk-derived-key-123456", "非 sk- 形态不收")
+})
+
+test("loader：控制台 401 但存档有 sk- key → 聊天仍然可用（不等控制台）", async () => {
+  const credPath = join(tmpdir(), `crowllm-cred3-${process.pid}-${Date.now()}.json`)
+  saveDerivedKey("console-token-abcdefghijklmnop", "sk-saved-0123456789", credPath)
+  const fetchImpl = async (url) => {
+    if (String(url).includes("/api/")) return json({ code: "AUTH_UNAUTHORIZED", message: "Your session is no longer valid.", success: false }, 401)
+    return json({ ok: true })
+  }
+  const plugin = await CrowLLMPlugin({}, { fetch: fetchImpl, credPath })
+  const opts = await plugin.auth.loader(async () => accountRecord({ key: "console-token-abcdefghijklmnop" }))
+  assert.equal(opts.apiKey, "sk-saved-0123456789", "必须退回到存档的 sk- key，而不是 401")
+})
+
+// ---------------------------------------------------------------- relay 硬约束
+
+const relayWith = (fetchImpl, extra = {}) =>
+  createRelay({ fetchImpl, getAuth: async () => ({ key: "sk-test-0123456789" }), tokenOf: (a) => a.key, ...extra })
+
+test("relay：上游连不上必须返回 Response（503 + kept），绝不抛异常", async () => {
+  const relay = relayWith(async () => { throw new TypeError("fetch failed") })
+  const res = await relay("https://crowllm.com/v1/chat/completions", { method: "POST", body: "{}" })
+  assert.equal(res.status, 503)
+  assert.equal(res.headers.get("x-magpie-sign-in"), "kept")
+  assert.match((await res.json()).error.message, /连不上/)
+})
+
+test("relay：TTFB 超时 → 504，且 POST 不重试", async () => {
+  let calls = 0
+  const relay = relayWith((url, init) => {
+    calls += 1
+    return new Promise((_, reject) => init.signal.addEventListener("abort", () => reject(init.signal.reason), { once: true }))
+  })
+  const res = await relay("https://crowllm.com/v1/chat/completions", { method: "POST", body: "{}" })
+  assert.equal(calls, 1, "POST 只发一次（重发=双倍计费）")
+  assert.ok([503, 504].includes(res.status), `期望 503/504，实际 ${res.status}`)
+})
+
+test("relay：GET 连接层失败重试一次，第二次成功就正常返回", async () => {
+  let calls = 0
+  const relay = relayWith(async () => {
+    calls += 1
+    if (calls === 1) throw new TypeError("ECONNRESET")
+    return json({ data: [{ id: "glm-5.4" }] })
+  })
+  const res = await relay("https://crowllm.com/v1/models", { method: "GET" })
+  assert.equal(calls, 2)
+  assert.equal(res.status, 200)
+})
+
+test("relay：200 + {success:false} 业务信封必须归一成真实错误，不能当正文给宿主", async () => {
+  const relay = relayWith(async () => json({ success: false, message: "额度不足，请充值" }))
+  const res = await relay("https://crowllm.com/v1/chat/completions", { method: "POST", body: "{}" })
+  assert.equal(res.status, 429)
+  const body = await res.json()
+  assert.match(body.error.message, /额度|余额/)
+})
+
+test("relay：stream:true 但上游回裸 JSON → 补成合法 SSE（否则宿主报 did not stream）", async () => {
+  const relay = relayWith(async () => json({ id: "x", choices: [{ message: { role: "assistant", content: "你好" } }] }))
+  const res = await relay("https://crowllm.com/v1/chat/completions", { method: "POST", body: JSON.stringify({ stream: true, messages: [] }) })
+  assert.equal(res.status, 200)
+  assert.match(res.headers.get("content-type"), /text\/event-stream/)
+  const text = await res.text()
+  const frames = text.split("\n\n").filter(Boolean)
+  assert.equal(frames.length, 2, "一帧数据 + 一帧 [DONE]")
+  assert.match(frames[0], /^data: \{/)
+  assert.equal(frames[1].trim(), "data: [DONE]")
+})
+
+test("relay：非流式重包后必须去掉 content-encoding / content-length（否则解压失败）", async () => {
+  const relay = relayWith(async () => new Response(JSON.stringify({ id: "x", choices: [] }), {
+    status: 200,
+    headers: { "content-type": "application/json", "content-encoding": "gzip", "content-length": "999" },
+  }))
+  const res = await relay("https://crowllm.com/v1/chat/completions", { method: "POST", body: "{}" })
+  assert.equal(res.headers.get("content-encoding"), null)
+  assert.equal(res.headers.get("content-length"), null)
+  assert.equal((await res.json()).id, "x")
+})
+
+test("relay：容量类文案（无可用渠道）→ 503 可重试，不搁置模型也不动账号", async () => {
+  const relay = relayWith(async () => json({ error: { code: "no available channel", message: "无可用渠道" } }, 429, { "retry-after": "60" }))
+  const res = await relay("https://crowllm.com/v1/chat/completions", { method: "POST", body: "{}" })
+  assert.equal(res.status, 503)
+  assert.equal(res.headers.get("x-magpie-sign-in"), "kept")
 })

@@ -126,8 +126,10 @@ magpie plugin add "D:\path\to\magpie-crowllm"
 
 ## 模型目录
 
-- 静态表 144 条，来自站点自身的 `/api/pricing` + `/v1/models`（不是手写猜的）
-- 运行时优先用匿名可读的 `/api/pricing` 刷新（10 分钟缓存，失败回退静态表）
+- 静态表 144 条（打包时从站点自身的 `/api/pricing` + `/v1/models` 生成，不是手写猜的）
+- 运行时**两者取并集**刷新：`/api/pricing`（匿名 200，价格 + 事实，95 条）∪ `/v1/models`
+  （匿名 200，144 条 id）→ 实测 **148 个模型**（多出来的是 4 个 `crow/auto*` 路由模型）。
+  上游新上模型不必等插件发版；10 分钟缓存，失败回退到上次结果 / 静态表
 - 每条带：真实 context/output 长度、reasoning、tool_call、输入模态（text/image/audio/video/pdf）、
   美元单价（`model_ratio × 2 = $/1M` 输入，`× completion_ratio` 输出）、24h 成功率/延迟
 - 免费标记只给「定价 0 且在 free 分组（或 `:free` 后缀）」的 20 个模型 —— 不把"没定价行"的
@@ -139,7 +141,10 @@ magpie plugin add "D:\path\to\magpie-crowllm"
 |---|---|---|
 | `没有响应：Header 'authorization' has invalid value` | 0.1.0 的事故：登录框里粘贴的值含中文/空格/换行，被存成了 key（0.1.1 起登录时就会拦住） | 升级到 0.1.1，`magpie plugin logout crowllm` 后重新登录，只复制 key 本身 |
 | `401 · This API key is not valid.` | key 失效或被停用 | 到站点重新生成 key，或用控制台令牌方式登录 |
-| `控制台令牌已过期` | 控制台会话到期（sk- key 仍有效） | 重新贴一次令牌；或只靠 sk- key 用 |
+| `控制台会话已过期` | 控制台会话到期（sk- key 仍有效，聊天不受影响） | 重新用「刷新 Cookie」方式登录一次即可长期续期 |
+| `上游 30s 内没有响应（504）` | 上游排队/挂住；POST 不会自动重发（避免双倍计费） | 稍后重试，或换模型 |
+| `连不上 CrowLLM（503）` | 网络/DNS/代理问题；账号没被标成退出登录（`X-Magpie-Sign-In: kept`） | 检查代理后重试 |
+| `额度或余额不足…请充值` | 站点真实欠费/额度耗尽 | 充值或用赠金内的免费模型 |
 ## 实测记录（2026-12-11，真机、真上游）
 
 | 项 | 命令 | 结果 |
@@ -207,6 +212,14 @@ docs/crowllm-api.md    站点接口与鉴权逆向记录
 - 旧的 `/api/user/checkin` 路由还在，但站点关掉了开关；插件只在文档里记录，不调用。
 - 控制台令牌与 sk- key 是两套凭据：令牌过期不影响模型调用。
 - 站点模型以 `,free`/`_thinking` 等后缀区分档位，选择器里按上游原名显示。
+- **协议面只接了 `POST /v1/chat/completions`**（144 个模型全部声明支持它）。站点另外还对外声明
+  `openai-response`（`/v1/responses`，139 个模型）、`anthropic`（`/v1/messages`，12 个）、
+  `gemini`（`/v1beta/models/{model}:generateContent`，14 个）三条线，以及 `/v1/alpha/search`、
+  `/v1/images/*`、`/v1/audio/*`、`/v1/rerank`、`/v1/video/*` —— 这些 relay 能原样透传（纯透传不挑路径），
+  但没有对应的 provider 条目/模型元数据，所以宿主还不会把请求发给它们。要不要接见
+  [docs/protocol-coverage.md](docs/protocol-coverage.md)。
+- 一个账号同时只能有「一条活的刷新 Cookie 链」：插件刷新后浏览器那枚就失效。想让网页也登着，
+  就用「控制台令牌」方式（15 分钟一次）。
 
 ## License
 

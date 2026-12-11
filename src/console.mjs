@@ -9,7 +9,7 @@
 import { ConsoleError } from "./errors.mjs"
 
 const TIMEOUT_MS = 20_000
-const USER_AGENT = "magpie-crowllm/0.1.0"
+import { USER_AGENT } from "./provider.mjs"
 
 export function createConsole({ fetchImpl = globalThis.fetch, base = "https://crowllm.com", tokenProvider = null } = {}) {
   async function attempt(method, path, { token, body, signal, timeoutMs = TIMEOUT_MS } = {}) {

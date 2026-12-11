@@ -1,5 +1,6 @@
 // 自检：manifest / 图标 / 契约形状 / 无本机路径 / 无真 token
 // 用法：node scripts/check.mjs
+import { execFileSync } from "node:child_process"
 import { readFileSync, readdirSync, statSync } from "node:fs"
 import { join, dirname } from "node:path"
 import { fileURLToPath } from "node:url"
@@ -110,6 +111,25 @@ check("tool names legal", () => {
     if (!/^[A-Za-z0-9_-]{1,48}$/.test(name)) throw new Error(`bad tool name ${name}`)
     if (typeof stub.tool[name].execute !== "function") throw new Error(`${name} has no execute`)
   }
+})
+
+check("repo hygiene (no tmp-* leftovers)", () => {
+  const junk = readdirSync(root).filter((f) => /^(tmp-|scratch\.|\.tmp)/.test(f) && !f.startsWith(".tmp-ok"))
+  if (junk.length) throw new Error(`root has temp files: ${junk.join(", ")}`)
+})
+check("icon parses as SVG", () => {
+  const svg = Buffer.from(String(pkg.magpie.icon).split(",")[1] ?? "", "base64").toString("utf8")
+  if (!/^<svg[\s>]/.test(svg.trim())) throw new Error("icon is not <svg…>")
+  if (!svg.trim().endsWith("</svg>")) throw new Error("icon svg is not closed")
+  if (!/viewBox="0 0 64 64"/.test(svg)) throw new Error("icon lost its viewBox")
+  return `${svg.length} bytes`
+})
+check("unit tests pass", () => {
+  const out = execFileSync(process.execPath, ["--test", "tests/runtime.test.mjs"], { cwd: root, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] })
+  const pass = Number(/^ℹ pass (\d+)$/m.exec(out)?.[1] ?? 0)
+  const failCount = Number(/^ℹ fail (\d+)$/m.exec(out)?.[1] ?? 0)
+  if (!pass || failCount) throw new Error(`node --test: ${pass} pass / ${failCount} fail`)
+  return `${pass} tests`
 })
 
 for (const line of ok) console.log(`  ok  ${line}`)

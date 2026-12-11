@@ -41,12 +41,29 @@ export function latestRefresh(credential, path = DEFAULT_CRED_PATH) {
   return typeof entry?.refresh === "string" ? entry.refresh : ""
 }
 
+// 换出来的 sk- key 也留一份：控制台会话过期时聊天不该跟着挂（本次自检踩到）
+export function latestDerivedKey(credential, path = DEFAULT_CRED_PATH) {
+  const entry = readCredentials(path)[fingerprint(credential)]
+  return typeof entry?.derivedKey === "string" ? entry.derivedKey : ""
+}
+
+export function saveDerivedKey(credential, key, path = DEFAULT_CRED_PATH) {
+  const value = String(key ?? "").trim()
+  if (!/^sk-/i.test(value)) return
+  return writeEntry(credential, { derivedKey: value }, path)
+}
+
 export function saveRefresh(credential, refresh, path = DEFAULT_CRED_PATH) {
   const value = String(refresh ?? "").trim()
   if (!value) return
+  return writeEntry(credential, { refresh: value }, path)
+}
+
+function writeEntry(credential, patch, path = DEFAULT_CRED_PATH) {
   const store = readCredentials(path)
   const now = Date.now()
-  store[fingerprint(credential)] = { refresh: value, updatedAt: new Date(now).toISOString() }
+  const id = fingerprint(credential)
+  store[id] = { ...(store[id] ?? {}), ...patch, updatedAt: new Date(now).toISOString() }
   // 只留最近的几条，顺手丢过期条目
   const fresh = Object.entries(store)
     .filter(([, v]) => now - Date.parse(v?.updatedAt ?? 0) < MAX_AGE_MS)

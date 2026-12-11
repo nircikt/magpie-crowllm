@@ -1,5 +1,45 @@
 # CHANGELOG
 
+## 0.2.0 — 2026-12-11
+
+按 dsh-plugin-dev 交付自检做的全面体检，修掉 6 个能真打死用户的问题（每条都有回归用例）。
+
+### 修掉的 bug
+
+- **控制台一断，聊天跟着挂**：换 sk- key 失败时 `loader` 一律回 401，宿主把账号标成「已退出登录」。
+  现在只有真 401 才报登录失效，网络/5xx/超时回 503 + `X-Magpie-Sign-In: kept`；同时 `src/credstore.mjs`
+  会把换出来的 sk- key 也留一份，控制台不可达时直接用它（聊天不再需要控制台在线）
+- **一次「野刷新」能把整条 Cookie 链顶掉**：自检时用临时脚本刷了一次没落盘，账号立刻 401。
+  现在 `createConsoleSession` 默认自己落盘（不管调用方是谁），刷新 401 时还会回退到账号原件再试一次
+- **上游连不上时 `fetch` 抛异常**：宿主只看到「空响应」。现在任何传输层失败都返回 Response（超时 504、
+  连接层 503，均带 kept），POST 仍然绝不重发（双倍计费）
+- **`stream:true` 但上游回裸 JSON**：宿主按 SSE 解析报 `did not stream`。现在补成单帧 SSE + `[DONE]`
+- **非流式重包丢不掉的 hop-by-hop 头**：`content-encoding: gzip` / `content-length` 会跟着重包后的正文走，
+  下游解压即失败。现在统一剔除（SSE 分支早就是这么做的）
+- **`200 {"success":false}` 被当成功正文透传**：站点用这个形状报业务错误。现在也归一成真实状态码
+- **容量类文案被误判成模型下线**：`no available channel` 曾映射 404（搁置模型），实际是上游过载 →
+  现在 503 可重试 + kept；欠费/限流统一直说「额度或余额不足…请充值」并带 `retry-after: 60`
+
+### 变强的地方
+
+- **模型目录自更新**：`/v1/models` 实测匿名可读（200，144 条），`/api/pricing` 匿名给价格（95 条，含 4 个
+  `crow/auto` 路由模型）。目录原来是「打包时抓一次」，现在两者取并集 —— **148 个模型**，上游新上模型
+  不必等插件发版
+- **目录失败节流**：有旧目录时，站点抖动不再每次读目录都白等 12s
+- **额度卡片缓存**：成功 60s / 失败 5s；网络失败时保留上次窗口并标 kept，不再把卡片清空成一句 error
+- **UA 单一真源**：`provider.mjs` 生成一次（原来 catalog/console/usage/session 各写一份，0.1.0 / 0.1.5 / 0.1.6 漂移）
+- **`accept` 不再被硬写成 `application/json`**：流式客户端自己的 accept 优先
+- **`/api/status` 配额单位自检**：站点 `quota_per_unit` 与硬编码 500000 不一致时日志告警（美元换算不会静默错）
+- **`isRefreshCookieValue` 收紧**：只收 `[A-Za-z0-9._~-]{16,}`，带 `;` `,` `=` 的值会被拼成多条 Cookie
+- **账单端点用净化后的 key**：`keyOf` → `apiKeyOf`，原文含中文时不再抛 TypeError
+
+### 测试
+
+- 41 条（新增 7 条 relay 硬约束：传输失败返 Response、TTFB 超时 504 且 POST 不重试、GET 重试一次、
+  `success:false` 信封、裸 JSON → SSE、hop-by-hop 头剔除、容量类文案 503）+
+  2 条凭据（Cookie 与 sk- key 并存、控制台 401 时回退存档 key）
+- `scripts/check.mjs` 14 项全过
+
 ## 0.1.6 — 2026-12-11
 
 刷新 Cookie 会轮换，且只有一枚是活的 —— 真机撞上后补的持久化。

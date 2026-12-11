@@ -10,7 +10,11 @@ export const PROVIDER_WEBSITE = "https://crowllm.com"
 export const BASE = "https://crowllm.com"            // 站点根（控制台 API）
 export const API_BASE = "https://crowllm.com/v1"     // OpenAI 形状入口
 export const SDK = "@ai-sdk/openai-compatible"
-export const ICON = createRequire(import.meta.url)("../package.json").magpie.icon
+const PKG = createRequire(import.meta.url)("../package.json")
+export const ICON = PKG.magpie.icon
+// UA 只在这里生成一次（§P3.4）：模块各自写死会出现 0.1.0 / 0.1.5 / 0.1.6 三处漂移
+export const VERSION = PKG.version
+export const USER_AGENT = `magpie-crowllm/${VERSION}`
 
 // capabilities.input/output 五类布尔；只写 {text:true} 不算厂商表态
 export const TEXT_ONLY = { text: true, image: false, audio: false, video: false, pdf: false }
