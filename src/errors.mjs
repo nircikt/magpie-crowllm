@@ -126,6 +126,9 @@ export function errorResponseOf(error) {
   return errorResponse(error.status, error.code, error.message, headers)
 }
 
+// 控制台 API（/api/*）认证失败码判定：大小写不敏感，三处共用（session/console/getter）
+export const isAuthCode = (code) => /^AUTH_UNAUTHORIZED$/i.test(String(code ?? ""))
+
 // 控制台 API（/api/*）错误对象：AUTH_UNAUTHORIZED → 401，其余按状态码
 export class ConsoleError extends Error {
   constructor(status, message, { code = "", body } = {}) {
@@ -135,6 +138,6 @@ export class ConsoleError extends Error {
     this.body = body
   }
   get unauthorized() {
-    return this.status === 401 || this.code === "AUTH_UNAUTHORIZED"
+    return this.status === 401 || isAuthCode(this.code)
   }
 }

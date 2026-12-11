@@ -1,5 +1,29 @@
 # CHANGELOG
 
+## 0.3.10 — 2026-12-12
+
+第九轮全面自检（audit9a 状态链 + audit9b 中继/工具两路深审，主会话逐项复核与修复）。
+
+### Fixed
+
+- **P2 checkin 外层取消被 soft() 吞成 done**：宿主 55s/用户取消触发 abort 后，`soft` 只重抛 401 与 `__deadline`，取消异常被吞 → 各消费点 break 走到最终 return（done/claimed 终态）→ 宿主/模型认为今天已查过「无可领项」当天不再重试，而 daily 明明 available → 每日奖励静默丢失。修复：`soft` 重抛条件加 `signal?.aborted`；run 外层 catch 返回 `outcome:"cancelled"` 的 partial（已入账部分如实保留）；`summarize` 对 cancelled 返回取消文案，绝不说「没有新的可领项」。
+- **P3 credstore 陈旧锁抢占 TOCTOU**：旧式「比对内容再 unlink」在比对与 unlink 两个 syscall 之间可被对手完成「比对+unlink+wx」全流程 → 我方 unlink 删掉对手新锁 → 双持锁并发 read-modify-write，最新活链覆盖丢失。修复：改 rename 原子搬走（两抢者恰一个成功）+ 搬走后校验内容仍是判陈旧那一份（误搬活锁原样放回）。
+- **P3 AUTH_UNAUTHORIZED 大小写三处口径不一**：session 用 `/i` 正则、console 与 getter 用字面量 `===`；站点改小写时三路行为分叉。修复：errors.mjs 导出 `isAuthCode()`（大小写不敏感），session/console/getter 三处共用。
+- **P3 usage billing 无 inflight 去重**：0.3.4 changelog 宣称的去重只做了 console 半边，billing 3 并发 = 3 次上游。修复：按 who 共享发起方 promise（记账全在发起方内完成 → 搭车方取消结构上不可能污染节流），搭车方带自己的 signal 可即时取消（B7 契约保持）。
+- **P3 checkin runner maxSpins=0 被 `||` 吞成 10**：与 tools 侧 0.3.4 同款修复（0/NaN 分开处理）自相矛盾。修复：`Number.isFinite` 判定，0 合法（不转）。
+- **P3 usage 订阅缓存 data:null 永不命中**：命中判据 `subsCache.value && …`，无订阅账号（免费主流形态）每个周期重打订阅端点。修复：加 `has` 哨兵，查过即缓存（60s TTL）。
+- **测试基建 cleanup 测试误伤外部占用**：并发子代理/magpie 占用 tmpdir 夹具时断言零残留会假红。改为容忍 ≤2 个被占用夹具。
+- **源码注释编码损坏清理**：7 文件 18 处 U+FFFD（丢字：调/不/程/宿/余/装/直/这/示/登/许/返/刷/独/分/钟/端/组）按上下文逐一修复。
+
+## 0.3.9 — 2026-12-12
+
+第八轮全面自检（audit8a/8b 双路深审）。
+
+- **P2** 候选环淘汰改用 `ConsoleError.unauthorized` getter：200 + `{success:false, code:"AUTH_UNAUTHORIZED"}` 信封认证失败不再击穿候选环（0.3.8 只认 HTTP 401，漏了站点 /api/* 的 200 信封形态）
+- **P2** SSE `judgeData` 移除 truthy 内容字段豁免：`choices:[]` / `delta:{}` / `candidates:[]` 不再让错误信封逃过归一（A1/A9 铁律：错误绝不吞成 200 正文）
+- **P2** usage 账单路径：signal 取消不再写 `failedAt`（0.3.10 起 by 结构：记账收进发起方 promise）
+- **P3** SSE carry 护栏移到 `continue` 之前：上游持续发无换行超长单行时不再绕过 1MiB 上限
+
 ## 0.3.8 — 2026-12-12
 
 第七轮全面自检（audit7 只读深审 + 活体回归）。**推翻 0.3.7 的 B3 修法**：那一版假设「完成时刻 = 服务端轮换顺序」，实测不成立。
@@ -152,7 +176,7 @@
   asApiError 用信封数字码当状态提示（429 带 retry-after、401 走认证）。
 - **裸 JSON 补帧 tool_calls 缺 index**：非流式 message.tool_calls 没有 index，宿主把并行多 call 全解成 0 号
   → 折叠成一个（args 拼坏 JSON）。合成 delta 时补 index。
-- **session 过期时间未知 + ���新链 → 每次重铸**：expiresAt=0 恒过期 → 轮换风暴。铸后保守信任 60s。
+- **session 过期时间未知 + 刷新链 → 每次重铸**：expiresAt=0 恒过期 → 轮换风暴。铸后保守信任 60s。
 - **usage self=null 判耗尽**：success:true data:null 被当钱包 0 → used:100。按失败/未知处理。
 - **checkin hook 状态读取无预算**：crewStatus 默认 20s + 401 重试最坏 60s，加 run 40s 超宿主硬限。
   状态 10s + run 35s。
@@ -179,7 +203,7 @@
 
 ## 0.3.3 — 2026-12-11
 
-第二轮全量 bug 审计（两个���立审计会话 + 主会话逐行复核）后的集中修复。86 项回归测试全绿。
+第二轮全量 bug 审计（两个独立审计会话 + 主会话逐行复核）后的集中修复。86 项回归测试全绿。
 
 ### P1（丢链 / 双倍计费 / 错误路由 / 永久挂死）
 
@@ -210,14 +234,14 @@
 - **二进制直通无背压无看门狗**：start() 无界泵全量堆内存、body 中途停住永久挂死。改 pull 驱动
   （消费端要一帧才读一帧）+ 120s 空闲看门狗。SSE 看门狗同样加 pull 背压（等消费端期间暂停空闲判定），
   并续用握手 decoder（跨 chunk 多字节检查不丢）。
-- **catalog 跨分组串目录**：entries/freeModels 失败兜底读共享 lastGroup（并发时是别的账号的��组）。
+- **catalog 跨分组串目录**：entries/freeModels 失败兜底读共享 lastGroup（并发时是别的账号的分组）。
   现兜底只用本分组缓存或静态表；read(explicitGroup) 支持调用方显式传分组，provider.models 把
   本次 auth 的分组传进去（全局 getAuthRef 最后写入者可能是别的账号）。
 - **checkin 单跳不受 40s 截止约束**：console 单跳 20s、401 重试最坏 60s 超宿主 55s 硬限。现截止
   信号 abort 所有在途调用 + 每跳 timeoutMs=剩余预算 + 任何 await 到点立刻落定 partial。
 - **ensureKey 选到受限/耗尽 key**：usable 只查 status/过期。现加 unlimited_quota/remain_quota>0
   且 !model_limits_enabled，不满足宁可新建。
-- **derivedKeys 缓存命中永不复核**：被吊销的 sk- key 卡死到重启。加 10 分�� TTL 自愈；
+- **derivedKeys 缓存命中永不复核**：被吊销的 sk- key 卡死到重启。加 10 分钟 TTL 自愈；
   keyInflight 去重（并发首用不再重复建 key）。
 - **consoleTokenProvider 单槽会话**：多账号交替即重建风暴。改按凭据 LRU Map（上限 8）。
 - **usage 冷启动失败无节流**：FAIL_TTL 守卫要求必须有旧值，首次失败后每次卡片刷新都真打站点。
@@ -308,7 +332,7 @@
 
 - **Responses 线验证通过**：`POST /v1/responses` 非流式 200（output "二"，usage 256 tokens）、
   流式 SSE 200（response.created → … → response.completed 全事件链）。模型默认仍走
-  chat completions（全部模型可用且已验证），Responses 由 relay 原样透传给外部客户��。
+  chat completions（全部模型可用且已验证），Responses 由 relay 原样透传给外部客户端。
 - **claude 模型 → `@ai-sdk/anthropic`**（原生 `/v1/messages`）；**gemini 模型 → `@ai-sdk/google`**
   （原生 `/v1beta/models/{id}:streamGenerateContent?alt=sse`）。两条线路由与鉴权已实测存在
   （Bearer / x-api-key / x-goog-api-key 都过鉴权闸门）；模型本身 pro-only，free 账号 503
@@ -333,7 +357,7 @@
 ### 能力与观测
 
 - `status` 新增：`modelsByGroup`（free 24 / pro 96 …）、`plans`（匿名 `/api/subscription/plans`，
-  10 分钟缓存）、`upgradeHint`（当前分组可用几个、升级解锁几个 —— 赠金买不动其他分���，实测）。
+  10 分钟缓存）、`upgradeHint`（当前分组可用几个、升级解锁几个 —— 赠金买不动其他分组，实测）。
 - console 客户端接入 `/api/perf-metrics?model=`（必须带 model，400 实测）与 `/api/subscription/plans`。
 - `free_models` 每条带 `protocol`（openai/anthropic/gemini）；付费模型标 `costEstimated`。
 - `cost` 推算来源显式标注：`costEstimated: true`（ratio×2 标定），免费 0 是站点声明不标注。

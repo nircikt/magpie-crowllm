@@ -52,7 +52,7 @@ const ACCOUNT_ARG = {
 const NO_CONSOLE =
   "这个账号只有 sk- key：读额度、领 Crew 奖励、管理 key 都需要控制台令牌。到 crowllm.com 登录 → DevTools → Network 里任取一条 /api/* 请求 → 复制 Authorization 的 Bearer 值 → 在 magpie 里用「控制台令牌」方式再登录一次"
 
-// 静态表按分组数一数：给「升级能解锁多少模型」的提���（free 24 / pro 96 …）
+// 静态表按分组数一数：给「升级能解锁多少模型」的提示（free 24 / pro 96 …）
 function groupCounts() {
   const out = {}
   for (const row of MODEL_ROWS) {

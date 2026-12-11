@@ -125,7 +125,7 @@ export const CrowLLMPlugin = async (input = {}, options = {}) => {
 
   // 「控制台令牌」登录方式把令牌存成账号 key，真正的 sk- key 第一次用到时才换（同进程内缓存）
   const derivedKeys = new Map()
-  const keyInflight = new Map()   // 并发 loader 只换一次 key：ensureKey「��不到就新建」并发会建出重复 key
+  const keyInflight = new Map()   // 并发 loader 只换一次 key：ensureKey「拿不到就新建」并发会建出重复 key
   async function resolveApiKey(auth) {
     const raw = apiKeyOf(auth)   // 已剔除 Bearer 前缀与不能进 header 的字符
     if (raw && /^sk-/i.test(raw)) return raw

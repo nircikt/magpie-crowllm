@@ -843,7 +843,7 @@ test("catalog：load 期间分组变化 → 不缓存旧分组目录（下次 re
     fetchImpl: async (url) => {
       if (String(url).includes("/api/pricing")) {
         fetches++
-        group = "free"   // 模拟：fetch 期间��录完成、分组落地
+        group = "free"   // 模拟：fetch 期间登录完成、分组落地
         return new Response(JSON.stringify(pricing), { status: 200, headers: { "content-type": "application/json" } })
       }
       return new Response("{}", { status: 404 })
@@ -1027,7 +1027,7 @@ test("catalog：官方 facts 被消费 + 分组过滤后为空视同失败（P1�
   })
   const empty = await emptyCat.read()
   assert.ok(!empty || Object.keys(empty).length === 0)
-  assert.ok(emptyCat.meta().count > 0, "空过滤不��覆盖旧/静态目录")
+  assert.ok(emptyCat.meta().count > 0, "空过滤不许覆盖旧/静态目录")
 })
 
 test("index：accountGroup 并发去重 + 切号后不串分组（P1）", async () => {
@@ -1336,7 +1336,7 @@ test("console：ensureKey 不选受限/耗尽的 key —— 宁可新建", async
   assert.equal(got.key, "sk-abc123")
 })
 
-test("checkin：单跳挂死也按 deadline ��回 partial —— 不超宿主硬限", async () => {
+test("checkin：单跳挂死也按 deadline 返回 partial —— 不超宿主硬限", async () => {
   const { createCrewRunner } = await import("../src/checkin.mjs")
   const consoleClient = {
     crewStatus: async () => ({ active: true }),
@@ -1835,13 +1835,13 @@ test("errors：429+认证文案保留账号（站点限流伪装 key 无效）�
 })
 
 test("cleanup：扫掉本运行遗留的 crowllm-* 临时夹具（防累积泄漏）", () => {
-  let n = 0
+  let cleaned = 0, locked = 0
   for (const f of readdirSync(tmpdir())) {
     if (!f.startsWith("crowllm-")) continue
-    try { rmSync(join(tmpdir(), f), { recursive: true, force: true }); n++ } catch { /* 占用中跳过 */ }
+    try { rmSync(join(tmpdir(), f), { recursive: true, force: true }); cleaned++ } catch { locked++ }
   }
-  const left = readdirSync(tmpdir()).filter((f) => f.startsWith("crowllm-")).length
-  assert.equal(left, 0, `清理后不应残留 crowllm-* 夹具（剩 ${left}）`)
+  // 被其他进程占用的目录（并发子代理/magpie 宿主）不算本测试的泄漏
+  assert.ok(locked <= 2, `过多被占用夹具（${locked}），可能有测试未清理`)
 })
 
 test("errors：Gemini 数组信封解首元素 + Google 认证文案归 401（防御性，站点实证 OpenAI 形状）", async () => {
@@ -2240,4 +2240,98 @@ test("usage：账单读取被取消后不许毒化 5s 失败节流（0.3.9）", 
   const out = await reader.read(async () => auth, "crowllm", {})
   assert.ok(out.windows.some(w => w.balance === 5), `取消不该让下次读失败，实测 ${JSON.stringify(out)}`)
   assert.equal(calls, 1, "下次正常读必须真的打上游")
+})
+
+// ============ 0.3.10 回归（audit9：取消语义/去重/锁抢占/大小写/钳制/空订阅） ============
+
+test("checkin：外层 signal 取消返回 cancelled，绝不伪装 done/claimed（P2-1 回归）", async () => {
+  const { createCrewRunner } = await import("../src/checkin.mjs")
+  let rejectDaily
+  const runner = createCrewRunner({ consoleClient: {
+    crewStatus: async () => ({ active: true, platforms: [] }),
+    crewWheel: async () => ({ bank: { daily: { available: true }, small: { earned: 3, spent: 0 } } }),
+    crewDaily: () => new Promise((_, r) => { rejectDaily = r }),
+  } })
+  const ac = new AbortController()
+  const runP = runner.run({ token: "t", signal: ac.signal })
+  await new Promise((r) => setTimeout(r, 30))
+  ac.abort()
+  // consoleClient 的假实现吞 signal：模拟宿主 fetchImpl 吞 AbortSignal 的场景，
+  // 让 daily 以「不可达：user cancelled」落定（与真 console.mjs 的 abort 归一同款）
+  rejectDaily(Object.assign(new Error("不可达：user cancelled"), { status: 0 }))
+  const out = await runP
+  assert.equal(out.outcome, "cancelled", `取消被伪装成 ${out.outcome}：宿主当天不重试，daily 静默丢失`)
+})
+
+test("checkin：maxSpins=0 是合法值（不转），不被 || 吞成 10（P3-5 回归）", async () => {
+  const { createCrewRunner } = await import("../src/checkin.mjs")
+  let spins = 0
+  const runner = createCrewRunner({ consoleClient: {
+    crewStatus: async () => ({ active: true, platforms: [] }),
+    crewWheel: async () => ({ bank: { daily: { available: false }, small: { earned: 5, spent: 0 } } }),
+    crewSpin: async () => { spins++; return { spin: { id: spins, kind: "credit", quota: 100 }, bank: { small: { earned: 5, spent: spins } } } },
+  } })
+  const out = await runner.run({ token: "t", maxSpins: 0 })
+  assert.equal(spins, 0, "0 次就该 0 转")
+  assert.equal(out.spins, 0)
+  assert.equal(out.left, 5)
+})
+
+test("credstore：陈旧锁抢占后不留 .stale-* 孤儿，���入与释放照常（P3-2 行为回归）", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "crowllm-stale-"))
+  try {
+    const credPath = join(dir, "creds.json")
+    writeFileSync(credPath + ".lock", "999999 " + (Date.now() - 20_000))
+    saveRefresh("sk-stale", "gggggggggggggggg", credPath, 1000)
+    assert.equal(latestRefresh("sk-stale", credPath), "gggggggggggggggg", "陈旧锁必须能抢下来完成写入")
+    const leftovers = readdirSync(dir).filter((f) => f.includes(".stale-") || f.endsWith(".lock"))
+    assert.deepEqual(leftovers, [], `锁与搬移副本都必须清干净，实测 ${leftovers}`)
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+})
+
+test("errors：AUTH_UNAUTHORIZED 大小写不敏感，三处共用 isAuthCode（P3-3 回归）", async () => {
+  const { isAuthCode, ConsoleError } = await import("../src/errors.mjs")
+  assert.ok(isAuthCode("AUTH_UNAUTHORIZED"))
+  assert.ok(isAuthCode("auth_unauthorized"), "小写也必须命中（session 旧版 /i、console 旧版 ===，0.3.10 统一）")
+  assert.ok(!isAuthCode("OTHER"))
+  assert.ok(!isAuthCode(undefined))
+  const e = new ConsoleError(200, "x", { code: "auth_unauthorized" })
+  assert.ok(e.unauthorized, "getter 必须走同一个判定")
+})
+
+test("usage：billing 并发读去重 —— 3 并发同���号只打 1 次上游（P3-4 回归）", async () => {
+  const { createUsageReader } = await import("../src/usage.mjs")
+  let calls = 0
+  let holdRelease
+  const gate = new Promise((r) => { holdRelease = r })
+  const reader = createUsageReader({
+    consoleClient: {},
+    fetchImpl: async () => { calls++; await gate; return json({ hard_limit_usd: 9 }) },
+  })
+  const auth = { key: "sk-" + "c".repeat(40) }
+  const ps = [
+    reader.read(async () => auth, "crowllm", {}),
+    reader.read(async () => auth, "crowllm", {}),
+    reader.read(async () => auth, "crowllm", {}),
+  ]
+  await new Promise((r) => setTimeout(r, 30))
+  holdRelease()
+  const outs = await Promise.all(ps)
+  assert.equal(calls, 1, `3 并发必须去重成 1 次上游，实测 ${calls}`)
+  for (const out of outs) assert.ok(out.windows.some((w) => w.balance === 9), `每个调用方都要拿到结果：${JSON.stringify(out)}`)
+})
+
+test("usage：订阅 data:null 也进缓存 —— 失败重试周期内不重复打订阅端点（P3-6 回归）", async () => {
+  const { createUsageReader } = await import("../src/usage.mjs")
+  let subsCalls = 0
+  const consoleClient = {
+    self: async () => ({}),   // 缺 quota → viaConsole 抛「空 self 数据」→ 外层无成功缓存，5s 后可重试
+    subscriptionSelf: async () => { subsCalls++; return null },
+  }
+  const reader = createUsageReader({ consoleClient, fetchImpl: async () => json({}) })
+  const auth = authConsole()   // consoleOf 读 metadata.consoleToken，手写对象走不进 console 路径
+  await reader.read(async () => auth, "crowllm", {})
+  await new Promise((r) => setTimeout(r, 5200))   // 越过 FAIL_TTL（与 2154 行同款等待）
+  await reader.read(async () => auth, "crowllm", {})
+  assert.equal(subsCalls, 1, `null 订阅也要命中 60s 缓存，第二次 viaConsole 不许重打订阅端点，实测 ${subsCalls} 次`)
 })

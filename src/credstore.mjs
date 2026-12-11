@@ -19,7 +19,7 @@ export const DEFAULT_CRED_PATH = join(
   "crowllm-session.json",
 )
 
-const MAX_ENTRIES = 32   // 8 会挤掉活跃账号的轮换链（实测��� 10 剩 8，重启即 401）
+const MAX_ENTRIES = 32   // 8 会挤掉活跃账号的轮换链（实测装 10 剩 8，重启即 401）
 const MAX_AGE_MS = 45 * 24 * 3600_000
 
 export function fingerprint(credential) {
@@ -68,8 +68,8 @@ function withLock(path, fn) {
     try { writeFileSync(lock, token, { flag: "wx" }); return true }
     catch { return false }
   }
-  // 返回「判定为陈旧时读到的原文」，非陈旧/读不到返回 null：抢锁 unlink 前据此比对，
-  // 避免删掉别的进程刚写入的新锁（isStale 与 unlink 之间被抢的双持锁竞态）
+  // 返回「判定为陈旧时的原始锁内容」，非陈旧/读不到返回 null：陈旧锁用 rename 原子搬走
+  // （两个并发抢者恰有一个成功），绝不 compare-then-unlink（TOCTOU 会删掉对手刚建的新锁 → 双持锁）
   const staleRaw = () => {
     try {
       const raw = readFileSync(lock, "utf8")
@@ -87,8 +87,24 @@ function withLock(path, fn) {
     const deadline = Date.now() + LOCK_WAIT_MS
     while (Date.now() < deadline) {
       const raw = staleRaw()
-      // 只删【判定陈旧时那一份】：重读比对一致才 unlink，别人刚抢走的新锁（内容不同）不删
-      if (raw !== null) { try { if (readFileSync(lock, "utf8") === raw) unlinkSync(lock) } catch { /* 别人可能刚抢走 */ } }
+      // 原子抢占陈旧锁：rename 是单 syscall，两个并发抢者恰有一个成功搬走同一份陈旧锁，
+      // 败者 ENOENT 后重读只会看到胜者的新鲜锁 → 正常等待。取代旧式 compare-then-unlink
+      // （比对与 unlink 两次 syscall 之间，对手完成 比对+unlink+wx，我方 unlink 删掉对手新锁 → 双持锁，探针实证）。
+      // 搬走后必须校验内容仍是判陈旧那一份：若窗口里对手已换上新锁，搬走的就是活锁 → 原样放回，绝不吞掉。
+      if (raw !== null) {
+        const moved = `${lock}.stale-${token}`
+        try {
+          renameSync(lock, moved)
+          let movedRaw = null
+          try { movedRaw = readFileSync(moved, "utf8") } catch { /* 读不到按非陈旧处理 */ }
+          if (movedRaw === raw) { try { unlinkSync(moved) } catch { /* 孤儿清理失败无碍 */ } }
+          else {
+            // 误搬了别人的新锁：路径空着就放回；已被更新者占位则清掉搬走的副本（其主人释放时按 token 比对自会跳过）
+            try { statSync(lock); try { unlinkSync(moved) } catch { } }
+            catch { try { renameSync(moved, lock) } catch { try { unlinkSync(moved) } catch { } } }
+          }
+        } catch { /* 已被别的进程搬走/删掉 */ }
+      }
       if (tryAcquire()) { acquired = true; break }
       sleepSync(LOCK_POLL_MS)
     }

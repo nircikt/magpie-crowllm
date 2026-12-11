@@ -6,7 +6,7 @@
 //   · 所有 /api/* 都需要 `Authorization: Bearer <access_token>`；响应信封 {success, message, data}
 //
 // 这个客户端只做三件事：读账号/额度、管理 sk- API key、跑 crew 活动（转盘/领取）。
-import { ConsoleError } from "./errors.mjs"
+import { ConsoleError, isAuthCode } from "./errors.mjs"
 
 const TIMEOUT_MS = 20_000
 import { USER_AGENT } from "./provider.mjs"
@@ -20,7 +20,7 @@ export function createConsole({ fetchImpl = globalThis.fetch, base = "https://cr
     const ctrl = new AbortController()
     const onAbort = () => ctrl.abort(signal?.reason)
     if (signal) signal.addEventListener("abort", onAbort, { once: true })
-    // ��主 fetchImpl 可能吞 AbortSignal（relay 同款防御）：超时不能只靠 abort 生效，
+    // 宿主 fetchImpl 可能吞 AbortSignal（relay 同款防御）：超时不能只靠 abort 生效，
     // 必须 Promise.race 兜底，否则上游挂死时这里永久不落地，吊死目录/额度/签到。
     let timerReject
     const guard = new Promise((_, reject) => { timerReject = reject })
@@ -59,7 +59,7 @@ export function createConsole({ fetchImpl = globalThis.fetch, base = "https://cr
       if (!payload.success) {
         const code = String(payload.code ?? "")
         // 站点会用 200 信封说认证失败：归一 401，call() 的刷新重试与上层「重新登录」提示才生效
-        throw new ConsoleError(code === "AUTH_UNAUTHORIZED" ? 401 : res.status, payload.message || payload.code || "CrowLLM 拒绝了这次请求", {
+        throw new ConsoleError(isAuthCode(code) ? 401 : res.status, payload.message || payload.code || "CrowLLM 拒绝了这次请求", {
           code,
           body: payload,
         })
@@ -110,7 +110,7 @@ export function createConsole({ fetchImpl = globalThis.fetch, base = "https://cr
     logStat: (opts) => call("GET", "/api/log/self/stat", opts),
     // 站点运行指标（匿名可读，必须带 model）：24h 成功率/延迟/请求数
     perfMetrics: (model, opts) => call("GET", `/api/perf-metrics?model=${encodeURIComponent(model)}`, opts),
-    // 订阅套餐（匿名可读）：升级解锁其��分组用
+    // 订阅套餐（匿名可读）：升级解锁其余分组用
     subscriptionPlans: (opts) => call("GET", "/api/subscription/plans", opts),
 
     // ---- API key（sk-…）管理 ----------------------------------------------

@@ -25,7 +25,7 @@ const ACTIONS = [
 
 export function createUsageReader({ fetchImpl = globalThis.fetch, consoleClient, log = () => {}, actionsEnabled = true } = {}) {
   // 订阅极少变：单独 10 分钟缓存，把控制台路径的 2 次/60s 降到 1 次/60s
-  let subsCache = { at: 0, by: "", value: null }
+  let subsCache = { at: 0, by: "", value: null, has: false }   // has：查过但无订阅（data:null）也要命中，否则免费账号每 60s 白打一次（0.3.10）
   // sk-only 账单路径也缓存（此前每次卡片刷新打 2 个端点）
   let billingCache = { at: 0, by: "", value: null, failedAt: 0 }
   async function viaConsole(auth, options) {
@@ -35,11 +35,11 @@ export function createUsageReader({ fetchImpl = globalThis.fetch, consoleClient,
     const now = Date.now()
     // 订阅缓存按账号隔离：失败回退绝不返回【别的账号】的订阅（串卡会误判 broke）
     let subsOk = false
-    const subsP = subsCache.value && subsCache.by === who && now - subsCache.at < 600_000
-      ? Promise.resolve(subsCache.value).then((v) => { subsOk = true; return v })
+    const subsP = subsCache.has && subsCache.by === who && now - subsCache.at < 600_000
+      ? Promise.resolve(subsCache.value).then((v) => { subsOk = !!(v && typeof v === "object"); return v })
       : consoleClient.subscriptionSelf({ token, signal })
-        .then((v) => { subsOk = !!(v && typeof v === "object"); subsCache = { at: Date.now(), by: who, value: v }; return v })   // data:null ≠ 有订阅
-        .catch(() => { subsOk = subsCache.by === who && subsCache.value != null; return subsOk ? subsCache.value : null })
+        .then((v) => { subsOk = !!(v && typeof v === "object"); subsCache = { at: Date.now(), by: who, value: v, has: true }; return v })   // data:null ≠ 有订阅
+        .catch(() => { subsOk = subsCache.has && subsCache.by === who && subsCache.value != null; return subsOk ? subsCache.value : null })
     const [self, subs] = await Promise.all([
       consoleClient.self({ token, signal }).catch((e) => ({ __error: e })),
       subsP,
@@ -159,6 +159,7 @@ export function createUsageReader({ fetchImpl = globalThis.fetch, consoleClient,
   let failedBy = ""
   // 并发卡片刷新去重（catalog/group/key 都有 inflight，usage 此前没有：3 并发 = 3 次上游）
   const consoleInflight = new Map()
+  const billingPromises = new Map()   // billing 路径同款按 who 去重（0.3.10，补 0.3.4 只做了 console 半边的欠账）
 
   async function readInner(getAuth, _provider, options = {}) {
       const auth = await getAuth()
@@ -235,31 +236,62 @@ export function createUsageReader({ fetchImpl = globalThis.fetch, consoleClient,
           actions: ACTIONS,
         }
       }
-      const billing = await viaBillingApi(auth, options?.signal ?? null)
-      // 缓存锚点取【完成时刻】：viaBillingApi 最坏可挂 15s，用请求起点的 now 会让 5s 的
-      // FAIL_TTL 在等待期间就过期、60s 的 OK_TTL 实际只剩 45s（实测两次慢失败连打 2 次上游）
-      const doneAt = Date.now()
-      if (billing) {
-        billingCache = { at: doneAt, by: who, value: billing, failedAt: 0 }
-        return billing
+      const billingInflight = billingPromises.get(who)
+      if (billingInflight) {
+        // 搭车方：自己的 signal 取消只摘自己的 listener（B7 响应取消），
+        // 绝不写 failedAt —— 发起方的成败由它自己的 promise 记账��一个卡片卸载不该毒化全员（0.3.10）
+        const s = options?.signal
+        if (!s) return billingInflight
+        let off
+        try {
+          return await Promise.race([billingInflight, new Promise((_, rej) => {
+            off = () => rej(Object.assign(new Error("billing aborted"), { __aborted: true }))
+            if (s.aborted) off(); else s.addEventListener("abort", off, { once: true })
+          })])
+        } catch {
+          return { plan: "", user: whoOf(auth), windows: [], error: "CrowLLM 额度读取已取消", actions: ACTIONS }
+        } finally { if (off) s.removeEventListener("abort", off) }
       }
-      // 取消 ≠ 失败：viaBillingApi 把 abort 吞成 null（与 console 路径 catch 同款），
-      // 若照写 failedAt，宿主一次切账号/卸载的取消就会毒化 5s 节流，
-      // 紧接着的正常读被挡住、卡片误报「不可达」（实测 calls=0）。与 console 路径同口径豁免。
-      const cancelled = !!options?.signal?.aborted
-      if (!cancelled) {
-        // 失败时只保留【本账号】的旧值；把 A 的 value 挂到 B 名下 = 两条路径串账号
-        billingCache = billingCache.by === who
-          ? { ...billingCache, failedAt: doneAt }
-          : { at: 0, by: who, value: null, failedAt: doneAt }
-      }
-      const stale = billingCache.by === who ? billingCache.value : null
-      return {
-        plan: stale?.plan ?? "",
-        user: whoOf(auth),
-        windows: stale?.windows ?? [],
-        error: cancelled ? "CrowLLM 额度读取已取消" : "这个账号只登录了 sk- key（聊天可用）：Crew 领奖与控制台额度需要控制台令牌。一键拿法见插件 docs/console-token.md（书签点一下就出令牌），或在 DevTools 里抄 /api/user/* 请求的 Bearer",
-        actions: ACTIONS,
+      // 发起方：带自己的 signal（B7 契约：abort 立刻落定，不白等满 15s）；
+      // 记账全部在发起方 promise 内完成 → 搭车方取消结构上不可能污染节流（0.3.10 取代 0.3.9 的事后 cancelled 检查）
+      let settle
+      const p = new Promise((r) => { settle = r })
+      billingPromises.set(who, p)
+      try {
+        const billing = await viaBillingApi(auth, options?.signal ?? null)
+        // 缓存锚点取【完成时刻】：viaBillingApi 最坏可挂 15s，用请求起点的 now 会让 5s 的
+        // FAIL_TTL 在等待期间就过期、60s 的 OK_TTL 实际只剩 45s（实测两次慢失败连打 2 次上游）
+        const doneAt = Date.now()
+        if (billing) {
+          billingCache = { at: doneAt, by: who, value: billing, failedAt: 0 }
+          settle(billing)
+          return billing
+        }
+        const aborted = !!options?.signal?.aborted
+        if (!aborted) {
+          // 失败时只保留【本账号】的旧值；把 A 的 value 挂到 B 名下 = 两条路径串账号
+          billingCache = billingCache.by === who
+            ? { ...billingCache, failedAt: doneAt }
+            : { at: 0, by: who, value: null, failedAt: doneAt }
+        }
+        const stale = billingCache.by === who ? billingCache.value : null
+        const out = {
+          plan: stale?.plan ?? "",
+          user: whoOf(auth),
+          windows: stale?.windows ?? [],
+          error: aborted ? "CrowLLM 额度读取已取消" : "这个账号只登录了 sk- key（聊天可用）：Crew 领奖与控制台额度需要控制台令牌。一键拿法见插件 docs/console-token.md（书签点一下就出令牌），或在 DevTools 里抄 /api/user/* 请求的 Bearer",
+          actions: ACTIONS,
+        }
+        settle(out)
+        return out
+      } catch (error) {
+        // 绝不 reject 无人 await 的共享 promise（unhandledRejection 会崩宿主进程）：
+        // viaBillingApi 本身从不抛，这里只兜底未来改动；发起方与搭车方都拿错误卡
+        const errCard = { plan: "", user: whoOf(auth), windows: [], error: `CrowLLM 账单读取失败：${String(error?.message ?? error)}`, signIn: "kept", actions: ACTIONS }
+        settle(errCard)
+        return errCard
+      } finally {
+        billingPromises.delete(who)
       }
   }
 

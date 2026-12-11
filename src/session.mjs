@@ -10,7 +10,7 @@
 //   sk-…            → 不走这里（调用方用 API key）
 //   <JWT>           → 直接当 access_token 用，过期就没救（用户手动贴的那种）
 //   <其它串>        → 当作刷新 Cookie，按需换新 access_token，付 Set-Cookie 轮换
-import { ConsoleError } from "./errors.mjs"
+import { ConsoleError, isAuthCode } from "./errors.mjs"
 import { latestEntry, saveRefresh } from "./credstore.mjs"
 
 const BASE = "https://crowllm.com"
@@ -136,7 +136,7 @@ export function createConsoleSession({
     const token = String(data.access_token ?? data.accessToken ?? "")
     // 站点 /api/* 会用 200 + {success:false, code:"AUTH_UNAUTHORIZED"} 说认证失败（console.mjs 同款）。
     // 这里若不归一，mint() 的候选淘汰（认 unauthorized getter）就漏掉这枚死 Cookie，活链永不尝试。
-    if (!token && payload?.success === false && /AUTH_UNAUTHORIZED/i.test(String(payload?.code ?? ""))) {
+    if (!token && payload?.success === false && isAuthCode(payload?.code)) {
       throw new ConsoleError(401, payload?.message || "CrowLLM 刷新会话认证失败", { code: "AUTH_UNAUTHORIZED", body: payload })
     }
     if (!token) throw new ConsoleError(0, "CrowLLM 刷新会话没有返回 access_token")

@@ -23,6 +23,8 @@ const usdText = (q) => {
 // 一句话总结（检查结果给用户看，≤300 字）
 export function summarize(result, who = "CrowLLM") {
   if (!result?.active) return result?.message ?? "Crew 活动未开放"
+  // 取消 ≠ 完成：绝不能说「今天没有新的可领项」（模型会据此当天不再重试，daily 静默丢失）
+  if (result.outcome === "cancelled") return result.message ?? "已取消：再调一次 crew_daily 继续剩下的"
   const won = result.credit > 0 ? `，赢到 ${usdText(result.credit)} 赠金` : ""
   const left = result.left > 0 ? `，还剩 ${result.left} 次可转` : ""
   const visits = result.pendingVisits?.length
@@ -35,10 +37,12 @@ export function summarize(result, who = "CrowLLM") {
 export function createCrewRunner({ consoleClient, log = () => {} } = {}) {
   // 跑一遍今日动作；返回结构化结果（checkin hook 与 tools 共用）
   // deadlineMs：宿主工具 55s 硬限；每跳 console 20s，10 转最坏 200s+。
-  // 内部 40s 截止：到点返回 timed_out + 已完成部分，调用方再��一次继续（两段式）。
+  // 内部 40s 截止：到点返回 timed_out + 已完成部分，调用方再调一次继续（两段式）。
   async function run({ token, signal, maxSpins = MAX_SPINS, status: preStatus = null, deadlineMs = 40_000 } = {}) {
     // 内部钳制：tools 已钳 1-10，但 _internal.runner 直调（测试/未来调用方）传 100 会转 100 次
-    maxSpins = Math.floor(Math.min(MAX_SPINS, Math.max(0, Number(maxSpins) || MAX_SPINS)))
+    // 0 是合法值（不转），不能被 || 吞成 MAX_SPINS；NaN/负数才回落
+    const spinsN = Number(maxSpins)
+    maxSpins = Math.floor(Math.min(MAX_SPINS, Math.max(0, Number.isFinite(spinsN) ? spinsN : MAX_SPINS)))
     const stopAt = Date.now() + deadlineMs
     const detail = []
     let credit = 0
@@ -84,12 +88,14 @@ export function createCrewRunner({ consoleClient, log = () => {} } = {}) {
         throw error
       }
     }
-    // 非致命步：失败记录后继续下一步（转帖挂了��能把已领的转数漏转）；401 与 deadline 是例外。
+    // 非致命步：失败记录后继续下一步（转帖挂了不能把已领的转数漏转）；401、deadline、外层取消是例外。
     // deadline 必须重抛：吞成 null 会让消费点 break 走到最终 return（done/claimed 无 timed_out），
     // 宿主当天不重试 → 剩余转数/未领 daily 静默丢失（外层 catch 把 __deadline 转 partial）。
+    // 外层取消同理：soft 吞掉 abort 会让 run 返回 done/claimed，宿主认为今天已查过「无可领项」，
+    // 当天不再重试 → 每日奖励静默丢失（0.3.10 修复）。
     const soft = async (name, fn) => {
       try { return await step(name, fn) }
-      catch (error) { if (error?.status === 401 || error?.__deadline) throw error; return null }
+      catch (error) { if (error?.status === 401 || error?.__deadline || signal?.aborted) throw error; return null }
     }
 
     try {
@@ -126,7 +132,7 @@ export function createCrewRunner({ consoleClient, log = () => {} } = {}) {
       detail.push({ step: "daily", ok: true, skipped: "今天已领过" })
     }
 
-    // 2) 里���碑换转数。站点 collect 只回 granted:int（bundle 实证，无 bank）：
+    // 2) 里程碑换转数。站点 collect 只回 granted:int（bundle 实证，无 bank）：
     // 前端靠 onBankChanged 重拉 wheel；这里必须本地把 earned 加上，否则第 4 步用旧 bank
     // 算 left=0，刚领到的转数全被漏转（0.3.2 之前的真 bug）。collected 也要本地累计。
     let collected = Number(wheel0?.collected ?? 0)
@@ -197,6 +203,14 @@ export function createCrewRunner({ consoleClient, log = () => {} } = {}) {
     }
     } catch (error) {
       if (error?.__deadline) return partial()
+      // 外层取消（宿主 55s / 用户主动）：返回 cancelled partial，绝不给 done/claimed 终态
+      if (signal?.aborted) return {
+        active: true, outcome: "cancelled", timed_out: null, claimed, credit, creditUsd: quotaToUsd(credit), spins,
+        left: Math.max(0, Number(bank?.small?.earned ?? 0) - Number(bank?.small?.spent ?? 0)),
+        bank: { small: bank?.small ?? null, daily: bank?.daily ?? null },
+        pendingVisits: [], detail,
+        message: "已取消：已完成部分动作（结果已入账），再调一次 crew_daily 继续剩下的",
+      }
       throw error
     } finally {
       clearTimeout(deadlineTimer)

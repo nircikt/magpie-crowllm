@@ -113,7 +113,7 @@ function sseFromPayload(text, res) {
   })
 }
 
-// SSE 握手（A1/A9）：200 + text/event-stream 不���接透传 —— 先读首个真实 data: 帧，
+// SSE 握手（A1/A9）：200 + text/event-stream 不直接透传 —— 先读首个真实 data: 帧，
 // 是错误信封（new-api 常态）就在返回 Response 前按真实码归一，绝不把错误吞成 200 正文。
 // 首帧可以合法地慢（思考/排队），所以用与看门狗相同的空闲上限，不另设短超时。
 async function sseHandshake(res, signal) {
@@ -417,7 +417,7 @@ export function createRelay({ fetchImpl, getAuth, tokenOf, getHeaders = () => ({
   return async function relay(input, init, tokenOverride) {
     // Request 对象输入：method/headers/body/signal 全在 Request 上。init 缺省时不取出来，
     // POST 会被当 GET 发出去（连接失败还按 GET 重试 = 双倍计费），body 里的 stream:true
-    // 也看不见（include_usage 注入失效 → 流式没有 usage 帧）。��里统一归一成 (url, init)。
+    // 也看不见（include_usage 注入失效 → 流式没有 usage 帧）。这里统一归一成 (url, init)。
     if (typeof input !== "string" && input && typeof input.url === "string" && typeof input.method === "string") {
       try {
         const req = input
