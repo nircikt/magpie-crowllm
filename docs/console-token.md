@@ -59,3 +59,19 @@ magpie quota crowllm            # 应能显示钱包 / 赠金
 | `AUTH_UNAUTHORIZED: Your session is no longer valid` | 网页登录态过期了：重新在站点登录一次再点书签 |
 | `控制台令牌已过期` | 令牌到期：重复上面步骤换一枚（sk- key 仍然有效，聊天不受影响） |
 | 不想再要令牌了 | `magpie plugin login crowllm` 选第 1 项重新用 sk- key 覆盖即可 |
+
+## 令牌的寿命（实测）
+
+站点发的是 15 分钟的访问令牌，实测签发的 JWT 里 `exp - iat = 900` 秒：
+
+```json
+{"token_use":"access","sid":"…","aud":["new-api-dashboard"],"exp":1796987103,"iat":1796986203}
+```
+
+- 聊天**不受影响**：插件第一次用令牌时已经换出一条 sk- key（名字 `magpie`），之后一直用它。
+- 额度 / Crew 签到要在令牌活着的时候做；过期后额度卡片会退回 `/v1` 账单端点（sk- key 就能读），
+  只是看不到赠金细分，签到钩子会如实报「控制台令牌已过期（sk- key 仍可用）」，不会假装领到。
+- 想让签到每天都跑：令牌过期后按本文再取一次（书签一下 + `magpie plugin login crowllm` 一次），
+  或者干脆保持网页登录态，过期时重取。
+- `/api/user/token` 会返回一个 32 位串，但它**不能**当控制台令牌用（实测拿它打 `/api/user/self` 是 401），
+  别拿它登录。
