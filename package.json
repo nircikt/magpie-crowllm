@@ -1,0 +1,42 @@
+{
+  "name": "magpie-crowllm",
+  "version": "0.1.0",
+  "description": "CrowLLM for magpie: one OpenAI-compatible key in front of 144 models, with the free shelf, wallet, crew daily wheel and check-in wired in.",
+  "type": "module",
+  "main": "./index.mjs",
+  "exports": "./index.mjs",
+  "files": [
+    "index.mjs",
+    "src",
+    "scripts",
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "license": "MIT",
+  "keywords": [
+    "magpie",
+    "magpie-plugin",
+    "crowllm",
+    "openai-compatible"
+  ],
+  "magpie": {
+    "name": "CrowLLM",
+    "icon": "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA2NCA2NCI+CjxyZWN0IHdpZHRoPSI2NCIgaGVpZ2h0PSI2NCIgcng9IjE0IiBmaWxsPSIjMGIwZTE0Ii8+CjxwYXRoIGQ9Ik0xNCA0MGM2LTIgOS02IDExLTExIDItNiA3LTExIDE1LTEwIDUgLjYgOCAzIDkgNiAzIC42IDUgMiA2IDQtMiAuNi00IC44LTUgMS42IDIgMyAyIDctLjYgOS40LTIgMi01IDMtOSAzSDI1Yy01IDAtOS0xLTExLTN6IiBmaWxsPSIjZjRmNmZiIi8+CjxjaXJjbGUgY3g9IjQyLjUiIGN5PSIyNS41IiByPSIxLjkiIGZpbGw9IiMwYjBlMTQiLz4KPHBhdGggZD0iTTUwIDI3LjUgNTggMzBsLTggMi40eiIgZmlsbD0iI2ZmYjAzYSIvPgo8cGF0aCBkPSJNMjAgNDJjMyA0IDggNiAxNCA2aDgiIHN0cm9rZT0iI2Y0ZjZmYiIgc3Ryb2tlLXdpZHRoPSIyLjYiIHN0cm9rZS1saW5lY2FwPSJyb3VuZCIgZmlsbD0ibm9uZSIvPgo8L3N2Zz4=",
+    "providers": {
+      "crowllm": {
+        "id": "crowllm",
+        "name": "CrowLLM",
+        "website": "https://crowllm.com"
+      }
+    },
+    "maxConcurrency": 2
+  },
+  "scripts": {
+    "test": "node --test tests/*.test.mjs",
+    "check": "node scripts/check.mjs"
+  }
+}

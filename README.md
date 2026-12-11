@@ -1,0 +1,139 @@
+# magpie-crowllm
+
+把 [CrowLLM](https://crowllm.com) 接进 magpie：**一个 provider 反代 + 6 个工具 + 自动领奖**。
+
+CrowLLM 是 new-api 系的聚合站（144 个模型，20 个免费），前端是重度定制的 React SPA。这个插件把它的
+`/v1/*` 原样反代给 magpie 的模型选择器用，同时把控制台侧的额度、API key 管理和 **Crew 每日活动**
+做成 magpie 能自动跑的东西。
+
+```
+登录 ① 贴 sk- API key      → 立刻可用（模型 + 反代）
+登录 ② 贴控制台令牌          → 自动复用/新建 sk- key，并解锁额度 / Crew 领奖 / key 管理
+```
+
+---
+
+## 装
+
+```bash
+# GitHub
+magpie plugin add github:nircikt/magpie-crowllm
+
+# 本地开发
+magpie plugin add "D:\path\to\magpie-crowllm"
+```
+
+装完如果 provider 是关的：`magpie provider on crowllm`。
+
+## 登录
+
+### 方式一：sk- API key（30 秒，够用）
+
+1. [crowllm.com](https://crowllm.com) → 控制台 → 令牌 → 新建（`unlimited_quota` 随便勾）
+2. 复制 `sk-…`
+3. magpie → 设置 → 模型 → CrowLLM → 登录 → 选 **CrowLLM API key** → 粘贴
+
+### 方式二：控制台令牌（多一步，多三件事）
+
+控制台令牌是浏览器会话里的 `access_token`（`Authorization: Bearer <它>`）。它**不是** API key，
+但用它可以自动建一条 sk- key，并且解锁「额度 / Crew 领奖 / key 管理」三件只有登录态才做得的事。
+
+怎么拿：
+
+1. 浏览器登录 crowllm.com
+2. F12 → Network → 任取一条 `/api/` 请求 → Request Headers → 复制 `Authorization: Bearer` 后面那一整串
+3. magpie 里选 **CrowLLM 控制台令牌** → 粘贴 → 插件自动：验证令牌 → 复用名为 `magpie` 的 key
+   （没有就新建一条 `unlimited_quota` 的）→ 取明文 → 保存
+
+> 令牌有有效期（站点侧 `access_expires_at`）。过期后 sk- key 照常可用，插件会在额度卡片上提示
+> 「控制台令牌已过期」，重新贴一次即可。**绝不会因为令牌过期而废掉你的 key。**
+
+## 反代做了什么
+
+| 层 | 处理 |
+|---|---|
+| 上游 | `https://crowllm.com/v1`，OpenAI 兼容（`@ai-sdk/openai-compatible`） |
+| 路径 | 全部 `/v1/*` 透传（chat/completions、embeddings、models、rerank…） |
+| 流式 | 看门狗：30s 等首字节、120s 空闲才掐；SSE 按**响应** content-type 判定后透传（不猜） |
+| 二进制 | `image/*`、`audio/*`、`octet-stream` 直通不读 body |
+| 业务码 | 200 也可能是错误信封 → 嗅探 `code`/`error`，非成功码归一成错误响应，不把错误当正文喂给模型 |
+| 401 | 只有「key 无效 / 会话失效」这种精确认证失败才 401（整号 failover） |
+| 模型级 | `model_not_found`、`not available for this group` → 404，只搁置该模型 |
+| 429 | 透传 `retry-after`（CrowLLM 常给 60s，即使 key 无效也可能回 429，插件按文案区分） |
+| 重试 | 只对 GET 的连接层失败重试一次；POST 绝不重发（会双倍计费） |
+
+## 自动领奖（CrowLLM 的「签到」）
+
+**站点没有传统签到了**：`/api/status` 返回 `checkin_enabled: false`，前端 bundle 里也不调用
+`/api/user/checkin`。真正每天白拿的东西全在 Crew 活动里，所以插件的 `auth.checkin` 跑的是 Crew：
+
+| # | 动作 | 端点 | 条件 |
+|---|---|---|---|
+| 1 | 读活动状态 | `GET /api/crew/status` | 匿名可读；`active:false` 时如实返回 `inactive`，不做任何动作 |
+| 2 | 读奖池 | `GET /api/crew/wheel` | 拿 `bank.small.{earned,spent}`、`bank.daily.{available,resets_at}` |
+| 3 | 每日免费那一转 | `POST /api/crew/wheel/daily` | `daily.available === true` |
+| 4 | 里程碑换转数 | `POST /api/crew/wheel/collect` | 点击数到阈值且未结算 |
+| 5 | 转帖任务 | `POST /api/crew/task/repost` | `repost_url` 非空且任务未完成 |
+| 6 | 把已入账次数转掉 | `POST /api/crew/wheel/spin {wheel:"small"}` | 一次运行最多 10 次，可配 |
+| 7 | 关注任务 | 不自动做 | 必须真人停留 `dwell_seconds ≈ 120s`，插件只在结果里列出剩下几个 |
+
+- 重置点是 **UTC 零点**（`bank.daily.resets_at`），magpie 每个账号每个北京时间日问一次。
+- 返回的 `credit` 是这一轮实际赢到的赠金（quota），没赢就是 0。
+- 失败不谎报：没有控制台令牌 → `ineligible`；令牌过期 → `failed` + `signIn: "kept"`；活动关停 → `inactive`。
+
+卡片动作（额度卡片上的按钮，点了才跑）：**领今日奖励** / **转一次小转盘** / **打开 Crew 页面**。
+
+## 工具（agent 可直接调）
+
+| 工具 | 干什么 |
+|---|---|
+| `status` | 登录方式、打码的 key、是否有控制台令牌、分组、钱包/赠金、模型数与定价版本 |
+| `free_models` | 免费货架（20 个）+ 上下文/工具调用；`include_paid` 附付费前 40 条 |
+| `crew_status` | 活动是否开放、奖池、今日是否可领、已入账/已用次数、待真人停留的关注任务、重置时间 |
+| `crew_daily` | 跑一遍今日全部零成本动作，返回每步结果与赢到的赠金（= magpie 自动签到） |
+| `quota` | 钱包、赠金、订阅剩余、最近 N 条消耗（`/api/log/self`） |
+| `key` | 复用名为 `magpie` 的 key 或新建一条；默认打码，`reveal: true` 给明文 |
+
+## 模型目录
+
+- 静态表 144 条，来自站点自身的 `/api/pricing` + `/v1/models`（不是手写猜的）
+- 运行时优先用匿名可读的 `/api/pricing` 刷新（10 分钟缓存，失败回退静态表）
+- 每条带：真实 context/output 长度、reasoning、tool_call、输入模态（text/image/audio/video/pdf）、
+  美元单价（`model_ratio × 2 = $/1M` 输入，`× completion_ratio` 输出）、24h 成功率/延迟
+- 免费标记只给「定价 0 且在 free 分组（或 `:free` 后缀）」的 20 个模型 —— 不把"没定价行"的
+  `*_thinking` 变体谎报成免费
+
+## 开发
+
+```bash
+node scripts/check.mjs        # 14 项自检：manifest / 图标 / 契约 / 无本机路径 / 无真 token
+node --test tests/runtime.test.mjs   # 18 个行为测试（真实源码 + 假 fetch）
+```
+
+目录：
+
+```
+index.mjs              插件入口（config / auth / provider / tool）
+src/provider.mjs       provider 常量与模型条目构造
+src/models.generated.mjs  144 条模型元数据（生成物）
+src/catalog.mjs        动态目录（/api/pricing + 缓存）
+src/console.mjs        控制台 API 客户端（账号 / key / crew）
+src/auth.mjs           凭据形状与打码
+src/usage.mjs          额度窗口与卡片动作
+src/checkin.mjs        Crew 流程 + checkin hook
+src/tools.mjs          6 个工具
+src/relay.mjs          反代（看门狗 / SSE / 业务码归一）
+src/errors.mjs         错误分类（唯一的错误映射层）
+docs/crowllm-api.md    站点接口与鉴权逆向记录
+```
+
+## 已知边界
+
+- 关注/转发类"要真人"的任务不自动做（插件不做假停留，也不伪造 `dwell_seconds`）。
+- 旧的 `/api/user/checkin` 路由还在，但站点关掉了开关；插件只在文档里记录，不调用。
+- 控制台令牌与 sk- key 是两套凭据：令牌过期不影响模型调用。
+- 站点模型以 `,free`/`_thinking` 等后缀区分档位，选择器里按上游原名显示。
+
+## License
+
+MIT

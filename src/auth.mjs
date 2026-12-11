@@ -1,0 +1,79 @@
+// 凭据读取与规范化 —— 形状跟着登录方式走，字段放顶层（BUG #3）
+//
+// magpie 的账号记录：
+//   { type: "api", key: "sk-…", metadata: { consoleToken?, user?, savedAt? } }
+// key 永远是 sk- API key（反代用它），consoleToken 是可选的「控制台会话令牌」，
+// 用来读额度 / 跑 crew 活动 / 管理 key。没有 consoleToken 时这些能力降级，不假装成功。
+
+export const PROVIDER = "crowllm"
+
+// 顶层 key 优先，老记录可能有 access
+export function keyOf(auth) {
+  const k = auth?.key ?? auth?.access
+  return typeof k === "string" && k.trim() ? k.trim() : ""
+}
+
+// 控制台令牌：metadata 里显式放的那份优先；没有就把「不是 sk- 的账号 key」当成令牌用
+// （magpie 的 api 登录方式必须填一个 key，所以「控制台令牌」这种登录方式把令牌存成 key，
+//  再由 loader 换出真正的 sk- key —— 见 resolveApiKey）
+export function consoleOf(auth) {
+  const t = auth?.metadata?.consoleToken
+  if (typeof t === "string" && t.trim()) return t.trim()
+  const k = keyOf(auth)
+  return isConsoleToken(k) ? k : ""
+}
+
+export function isConsoleToken(v) {
+  const s = String(v ?? "").trim()
+  if (!s || /^sk-/i.test(s)) return false
+  return s.length >= 24 && !/\s/.test(s)
+}
+
+export function whoOf(auth) {
+  const u = auth?.metadata?.user
+  if (u && typeof u === "object") {
+    const name = u.username ?? u.email ?? u.display_name
+    if (typeof name === "string" && name) return name
+    if (Number.isInteger(u.id)) return `#${u.id}`
+  }
+  if (typeof auth?.metadata?.who === "string") return auth.metadata.who
+  const k = keyOf(auth)
+  return k ? maskKey(k) : "CrowLLM"
+}
+
+export function maskKey(key) {
+  const k = String(key ?? "")
+  if (!k) return ""
+  if (k.length <= 12) return `${k.slice(0, 4)}…`
+  return `${k.slice(0, 9)}…${k.slice(-4)}`
+}
+
+// 登录成功的记录：type 最后写（防宿主 recordOf 覆盖）
+export function accountRecord({ key, consoleToken, user, savedAt = new Date().toISOString() }) {
+  const metadata = { savedAt }
+  if (consoleToken) metadata.consoleToken = consoleToken
+  if (user && typeof user === "object") {
+    metadata.user = { id: user.id, username: user.username, email: user.email, group: user.group, role: user.role }
+  }
+  return { type: "api", key, metadata }
+}
+
+export function successOf(record) {
+  return { type: "success", ...record }
+}
+
+export function failedOf(error) {
+  return { type: "failed", error: String(error?.message ?? error ?? "登录失败").slice(0, 500) }
+}
+
+// sk- key 的基本形状校验（CrowLLM 的 key 形如 sk-<48 位>）
+export function looksLikeKey(v) {
+  const s = String(v ?? "").trim()
+  return /^sk-[A-Za-z0-9_-]{16,}$/.test(s) || /^[A-Za-z0-9_-]{40,}$/.test(s)
+}
+
+// 控制台令牌（JWT 或 opaque）—— 宽松：≥ 24 字符且不含空白
+export function looksLikeConsoleToken(v) {
+  const s = String(v ?? "").trim()
+  return s.length >= 24 && !/\s/.test(s)
+}
