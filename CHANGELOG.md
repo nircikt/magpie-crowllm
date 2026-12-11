@@ -1,5 +1,14 @@
 # CHANGELOG
 
+## 0.1.3 — 2026-12-11
+
+只有 `sk-` key 也能用，并且拿到控制台令牌不再需要 DevTools。
+
+- 新增 `docs/console-token.md`：一键书签（在 crowllm.com 页面上点一下，用同源 `POST /api/user/auth/refresh`
+  换出 `access_token` 并弹窗给出），附 DevTools 备选路线与回执对照表
+- README 登录章节改成「能力矩阵 + 两种方式」，明确：聊天/额度只要 sk- key（额度走 `/v1/dashboard/billing/*`，
+  实测端点存在），Crew 领奖与控制台赠金才需要令牌
+- 额度卡片的提示改为指向 `docs/console-token.md`，不再要求用户自己翻请求头
 ## 0.1.2 — 2026-12-11
 
 0.1.1 的收尾：坏 key 不再被「剥掉中文接着用」。

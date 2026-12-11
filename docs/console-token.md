@@ -1,0 +1,61 @@
+# 控制台令牌：一键拿法（不用 DevTools）
+
+「额度」和「每日 Crew 签到」要走站点的 `/api/*`，那里认的是**网页登录态的访问令牌**（长串，`eyJ…` 那种），
+不是你聊天用的 `sk-` key。所以要额外拿一次令牌 —— 但不需要翻 DevTools。
+
+## 只有 sk- key 也能用的部分
+
+| 能力 | 只需 sk- key | 需要控制台令牌 |
+|---|---|---|
+| 聊天 / 模型反代 | ✅ | — |
+| 额度（钱包、用量窗口） | ✅ 走 `/v1/dashboard/billing/subscription` + `/usage` | 令牌方式额度更细（赠金/订阅） |
+| 模型目录、免费货架 | ✅ | — |
+| Crew 每日奖励 / 转盘 / 转帖 | ❌ | ✅ |
+
+所以：**只想聊天，贴 key 就完事**；想要签到和赠金，再补一次令牌。
+
+## 一键书签（推荐）
+
+原理：你在 crowllm.com 上本来就带着登录 Cookie，书签里的一段脚本用同源请求
+`POST /api/user/auth/refresh`（实测需要 `Origin: https://crowllm.com`，在站点页面里天然满足）
+换回 `access_token`，然后弹窗把令牌显示出来 —— 你复制、粘到 magpie 就行。
+
+### 添加一次
+
+1. 在 Chrome 里按 `Ctrl+Shift+B` 显示书签栏
+2. 右键书签栏 → **添加网页 / Add page**
+3. 名称随便写：`CrowLLM 令牌`
+4. 网址一栏粘这一整段（**必须包含开头的 `javascript:`**）：
+
+```js
+javascript:void(async()=>{try{const r=await fetch('/api/user/auth/refresh',{method:'POST',credentials:'include',headers:{'content-type':'application/json'}});const j=await r.json().catch(()=>null);const t=j&&(j.data&&j.data.access_token||j.access_token);if(!t){alert('没拿到令牌：'+JSON.stringify(j).slice(0,300));return}prompt('CrowLLM 控制台令牌 —— 复制这一整串，粘到 magpie 的「CrowLLM 控制台令牌」登录里',t)}catch(e){alert('失败：'+e.message)}})()
+```
+
+### 每次要令牌时
+
+1. 浏览器里打开并**已登录** https://crowllm.com/ （页面停在站内任意一页）
+2. 点书签栏的「CrowLLM 令牌」
+3. 弹出的输入框里就是令牌 → 全选复制
+4. 终端：
+
+```bash
+magpie plugin login crowllm     # 选第 2 项「CrowLLM 控制台令牌（额度 + 签到，自动换 sk- key）」，粘上
+magpie provider on crowllm
+magpie quota crowllm            # 应能显示钱包 / 赠金
+```
+
+## 备选：DevTools 里抄
+
+1. 在 crowllm.com 按 `F12` → **Network** 面板 → 筛选 `self`
+2. 刷新页面，点第一条 `self` 请求
+3. **Headers → Request Headers → Authorization**，值是 `Bearer eyJ…`
+4. 只复制 `Bearer ` **后面**那一整串（本插件也会自动去掉多余的 `Bearer `）
+
+## 常见回执
+
+| 回执 | 含义 |
+|---|---|
+| `AUTH_ORIGIN_FORBIDDEN: request origin is not allowed` | 书签不是在 crowllm.com 页面上点的（换了域名/本地文件） |
+| `AUTH_UNAUTHORIZED: Your session is no longer valid` | 网页登录态过期了：重新在站点登录一次再点书签 |
+| `控制台令牌已过期` | 令牌到期：重复上面步骤换一枚（sk- key 仍然有效，聊天不受影响） |
+| 不想再要令牌了 | `magpie plugin login crowllm` 选第 1 项重新用 sk- key 覆盖即可 |

@@ -27,10 +27,19 @@ magpie plugin add "D:\path\to\magpie-crowllm"
 
 ## 登录
 
+**只想聊天的话，贴一把 `sk-` key 就够了**（方式一）；额度也会自动读
+（`/v1/dashboard/billing/subscription` 实测存在，只认 sk- key）。只有 **Crew 每日奖励 / 转盘** 必须再登录一次方式二。
+
+| 能力 | 只要 sk- key | 需要控制台令牌 |
+|---|---|---|
+| 聊天、模型反代、模型目录、免费货架 | ✅ | — |
+| 额度窗口（钱包 / 已用） | ✅ 走 `/v1` 账单端点 | 更细（赠金 / 订阅） |
+| Crew 每日奖励、转盘、转帖 | ❌ | ✅ |
+
 ### 方式一：sk- API key（30 秒，够用）
 
-1. [crowllm.com](https://crowllm.com) → 控制台 → 令牌 → 新建（`unlimited_quota` 随便勾）
-2. 复制 `sk-…`
+1. [crowllm.com](https://crowllm.com) → 控制台 → 令牌（`/keys`）→ 新建
+2. 复制 `sk-…` 整串（**别把说明文字一起选中**；含中文会被插件判为无效 key，见「常见报错」）
 3. magpie → 设置 → 模型 → CrowLLM → 登录 → 选 **CrowLLM API key** → 粘贴
 
 ### 方式二：控制台令牌（一个字段，自动换出 sk- key）
@@ -38,7 +47,10 @@ magpie plugin add "D:\path\to\magpie-crowllm"
 控制台令牌是浏览器会话里的 `access_token`（`Authorization: Bearer <它>`）。它**不是** API key，
 但用它可以自动建一条 sk- key，并且解锁「额度 / Crew 领奖 / key 管理」三件只有登录态才做得的事。
 
-怎么拿：
+**不用 DevTools 的一键拿法**：给浏览器加一个书签，在 crowllm.com 页面上点一下，令牌自己弹出来。
+完整步骤、书签代码与回执表见 **[docs/console-token.md](docs/console-token.md)**。
+
+手抄路线（DevTools）：
 
 1. 浏览器登录 crowllm.com
 2. F12 → Network → 任取一条 `/api/` 请求 → Request Headers → 复制 `Authorization: Bearer` 后面那一整串

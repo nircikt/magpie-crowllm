@@ -158,7 +158,7 @@ export function createUsageReader({ fetchImpl = globalThis.fetch, consoleClient,
         plan: "",
         user: whoOf(auth),
         windows: [],
-        error: "这个账号只登录了 sk- key：额度与签到还需要控制台令牌。到 crowllm.com 登录后，在 DevTools 里复制 /api/user/self 的 Bearer token，用「控制台令牌」方式再登录一次",
+        error: "这个账号只登录了 sk- key（聊天可用）：Crew 领奖与控制台额度需要控制台令牌。一键拿法见插件 docs/console-token.md（书签点一下就出令牌），或在 DevTools 里抄 /api/user/* 请求的 Bearer",
         actions: ACTIONS,
       }
     },
