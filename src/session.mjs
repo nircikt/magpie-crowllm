@@ -69,9 +69,6 @@ export function createConsoleSession({
   let refresh = isRefreshCookieValue(raw)
     ? (typeof initialEntry?.refresh === "string" && initialEntry.refresh ? initialEntry.refresh : raw)
     : ""
-  // 内存 refresh 有多新：盘上值只有比它新才采纳 —— 落盘失败后盘上是旧死值，
-  // 无条件采纳会毁掉内存活链 → 假 401（0.3.4 实测回归）
-  let refreshMintedAt = Number(initialEntry?.mintedAt ?? 0) || 0
   let access = looksLikeJwt(raw) ? raw : ""
   let expiresAt = access ? jwtExpiryMs(access) : 0
   let lastMintAt = 0
@@ -138,23 +135,17 @@ export function createConsoleSession({
     const data = payload?.data ?? payload ?? {}
     const token = String(data.access_token ?? data.accessToken ?? "")
     if (!token) throw new ConsoleError(0, "CrowLLM 刷新会话没有返回 access_token")
-    // stamp 取「轮换完成时刻」而非请求起点（B3 残余）：跨进程两枚 mint，先发的那枚
-    // 网络慢/站点排队后处理——它才是活链，但起点 stamp 更小，saveRefresh 的「旧铸拒写」
-    // 守卫会把它拒之门外，盘上留死链。完成时刻与服务端轮换顺序一致，先完成先 stamp。
-    const mintedAt = Date.now()
+    // stamp 只作候选环内的排序提示，不参与任何「谁更新」的拒绝判断（见 credstore.saveRefresh）
+    const mintedAt = now()
     // 站点会轮换刷新 Cookie：轮换后必须用新的，否则下一次刷新 401
     const rotated = cookieOf(res.headers?.getSetCookie?.() ?? res.headers?.get?.("set-cookie") ?? "")
     if (rotated && rotated !== cookieValue) {
       refresh = rotated
-      refreshMintedAt = mintedAt   // 内存是权威：落盘失败也不许被盘上旧值盖掉
-      // 旧值很快失效��必须把最新那枚留给下一次（跨重启、跨进程）
+      // 旧值很快失效，必须把最新那枚留给下一次（跨重启、跨进程）
       await persistRotated(rotated, mintedAt)
       log("refreshed the console session cookie (rotated)", "debug")
     } else {
-      // 刚证明可用的 cookie 要 stamp 当前时刻：归 0 会让盘上旧死值（stamp>0）下次重读时
-      // 重新排到活值前面（0.3.4 mintedAt 守卫的回归）。无条件推进：cookieValue===refresh
-      // 时也须更新，否则另一进程慢写的死值（stamp 更大）会覆盖本会话活链。
-      refreshMintedAt = mintedAt
+      // 这枚刚被服务端证明可用：记进内存候选环（原件本身永远作为最后一跳候选，不必落盘）
       refresh = cookieValue
     }
     access = token
@@ -164,41 +155,36 @@ export function createConsoleSession({
     return access
   }
 
-  // 先试最新的（可能来自 credstore），401 再试账号原件（可能还在宽限期）
-  async function mint({ signal } = {}) {
-    // 跨进程轮换：别的进程可能已经换了新 Cookie 落盘。本会话内存值不重读就永远是旧的，
-    // 两枚候选全被站点作废 → 假 401（credstore 里明明有活链）。每次 mint 前重读一次盘。
-    if (isRefreshCookieValue(raw)) {
-      const entry = latestEntry(raw, credPath)
-      const stored = typeof entry?.refresh === "string" ? entry.refresh : ""
-      const storedAt = Number(entry?.mintedAt ?? 0) || 0
-      // >= 而非 >：同毫秒内另一进程新写的 cookie 与本会话 stamp 相等，严格 > 会拒采纳
-      // （cookieV2 确实比首次 mint 落盘的 cookieV1 新，只是时间戳撞在同一毫秒）
-      if (stored && stored !== refresh && storedAt >= refreshMintedAt) {
-        refresh = stored
-        refreshMintedAt = storedAt
-      }
+  // 从盘上条目取候选 Cookie（新→旧）。0.3.8 前的旧条目只有单个 refresh，按单候选处理
+  function diskCandidates() {
+    if (!isRefreshCookieValue(raw)) return []
+    const entry = latestEntry(raw, credPath)
+    const list = []
+    if (Array.isArray(entry?.candidates)) {
+      for (const c of entry.candidates) if (c && typeof c.refresh === "string" && c.refresh) list.push(c.refresh)
     }
-    const candidates = [refresh, raw].filter((v, i, arr) => v && arr.indexOf(v) === i)
+    if (typeof entry?.refresh === "string" && entry.refresh) list.push(entry.refresh)
+    return list
+  }
+
+  // 候选环：内存值（本会话最近铸成，最可能活）→ 盘上候选（新→旧，跨进程）→ 账号原件（宽限期）。
+  // 绝不比较时间戳：站点刷新链单次有效，活链是【服务端最后处理】的那一枚，而客户端只看得见
+  // 响应到达顺序 —— 两个方向都会判错（B3 双向实测）。让 401 淘汰死值才是与顺序无关的解。
+  async function mint({ signal } = {}) {
+    const candidates = []
+    const push = (v) => { if (v && !candidates.includes(v)) candidates.push(v) }
+    push(refresh)
+    for (const c of diskCandidates()) push(c)
+    push(raw)
     let last
-    for (const candidate of candidates) {
+    for (let i = 0; i < candidates.length; i++) {
       try {
-        return await mintOnce(candidate, { signal })
+        return await mintOnce(candidates[i], { signal })
       } catch (error) {
         last = error
         if (error?.status !== 401) throw error
-        // 401 回退前再查一次盘：并发进程可能刚好在这几秒里轮换出了新值
-        if (isRefreshCookieValue(raw)) {
-          const entry = latestEntry(raw, credPath)
-          const stored = typeof entry?.refresh === "string" ? entry.refresh : ""
-          const storedAt = Number(entry?.mintedAt ?? 0) || 0
-          if (stored && stored !== refresh && storedAt >= refreshMintedAt && !candidates.includes(stored)) {
-            refresh = stored
-            refreshMintedAt = storedAt
-            candidates.splice(candidates.indexOf(candidate) + 1, 0, stored)
-          }
-        }
-        if (candidate !== candidates.at(-1)) log("stored refresh cookie was rejected; falling back to the account's own value", "debug")
+        // 401 期间别的进程可能又轮换出新值：补进候选继续试（不重排，只追加）
+        for (const c of diskCandidates()) push(c)
       }
     }
     throw last

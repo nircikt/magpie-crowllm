@@ -134,6 +134,30 @@ async function sseHandshake(res, signal) {
     reader.cancel().catch(() => {})
     throw transportError(ctrl.signal.reason ?? new Error("aborted"))
   }
+  // 判定一帧 data 内容：null=继续等；{error}=错误信封；{ok:true}=首个正常帧
+  const judgeData = (raw) => {
+    const text = String(raw ?? "").trim()
+    if (!text || text === "[DONE]") return null
+    let payload
+    try { payload = JSON.parse(text) } catch { return null }
+    if (Array.isArray(payload) && payload[0]?.error) payload = payload[0]
+    const errObj = payload?.error && (typeof payload.error === "object" ? !!(payload.error.message || payload.error.code) : typeof payload.error === "string" && !!payload.error.trim())
+    const codeBad = payload?.code != null && !SUCCESS_CODES.has(String(payload.code).toLowerCase())
+    const envelopeBad = payload?.success === false
+    // 正常帧的形状：OpenAI choices / Gemini candidates / Responses type / delta
+    const hasContent = payload?.choices || payload?.candidates || payload?.delta || (typeof payload?.type === "string" && payload.type !== "error")
+    if ((errObj || codeBad || envelopeBad) && !hasContent) {
+      const e = asApiError(200, payload)
+      if (!(e.status >= 400)) e.status = 502
+      return { error: e }
+    }
+    return { ok: true }
+  }
+  const settle = (verdict) => {
+    if (!verdict) return null
+    if (verdict.error) { reader.cancel().catch(() => {}); return { reader, chunks, carry, error: verdict.error, decoder } }
+    return { reader, chunks, carry, decoder }   // 首个真实数据帧正常 → 承诺 200 透传
+  }
   try {
     while (true) {
       const { value, done } = await Promise.race([reader.read(), abortPromise])
@@ -141,31 +165,25 @@ async function sseHandshake(res, signal) {
       chunks.push(value)
       carry += decoder.decode(value, { stream: true })
       if (!carry.includes("\n")) continue
-      const lines = carry.split(/\r?\n/)
-      carry = lines.pop() ?? ""
-      for (const line of lines) {
-        if (!line.startsWith("data:")) continue
-        const text = line.slice(5).trim()
-        if (!text || text === "[DONE]") continue
-        // F3 已知边界：逐行独立 parse，只支持单行 JSON 帧（new-api/OpenAI/Gemini 实测均单行）。
-        // SSE 规范允许把一事件拆成多条 data: 行再拼接；那种形状这里 parse 失败会 continue，
-        // 错误帧被当正文透传。真遇到再按空行聚合事件——当前上游无此形状，不动已验证的握手。
-        let payload
-        try { payload = JSON.parse(text) } catch { continue }
-        if (Array.isArray(payload) && payload[0]?.error) payload = payload[0]
-        const errObj = payload?.error && (typeof payload.error === "object" ? !!(payload.error.message || payload.error.code) : typeof payload.error === "string" && !!payload.error.trim())
-        const codeBad = payload?.code != null && !SUCCESS_CODES.has(String(payload.code).toLowerCase())
-        const envelopeBad = payload?.success === false
-        // 正常帧的形状：OpenAI choices / Gemini candidates / Responses type / delta
-        const hasContent = payload?.choices || payload?.candidates || payload?.delta || (typeof payload?.type === "string" && payload.type !== "error")
-        if ((errObj || codeBad || envelopeBad) && !hasContent) {
-          reader.cancel().catch(() => {})
-          const e = asApiError(200, payload)
-          if (!(e.status >= 400)) e.status = 502
-          return { reader, chunks, carry, error: e, decoder }
-        }
-        return { reader, chunks, carry, decoder }   // 首个真实数据帧正常 → 承诺 200 透传
+      // SSE 事件以空行分界，一个事件可含多条 data: 行，规范要求拼接后再解析。
+      // 逐行独立 parse 会把被拆行的错误信封当正文透传成 200（F3 实测：
+      // `data: {"error":{"code":401,` + `data: "message":"..."}}` 被吞成 200）。
+      const events = carry.split(/\r?\n\r?\n/)
+      carry = events.pop() ?? ""
+      for (const ev of events) {
+        const data = ev.split(/\r?\n/).filter((l) => l.startsWith("data:")).map((l) => l.slice(5).replace(/^ /, "")).join("\n")
+        if (!data) continue
+        const out = settle(judgeData(data))
+        if (out) return out
       }
+      // 尾块还没有事件边界：兼容「只发 data: 行、不发空行」的上游，保留单行快路径
+      for (const line of carry.split(/\r?\n/)) {
+        if (!line.startsWith("data:")) continue
+        const out = settle(judgeData(line.slice(5).replace(/^ /, "")))
+        if (out) return out
+      }
+      // 上游一直不补事件边界 → 视为坏流，别让 carry 无限膨胀
+      if (carry.length > 1 << 20) throw transportError(new Error("upstream SSE never terminated an event"))
     }
   } catch (error) {
     reader.cancel().catch(() => {})

@@ -236,14 +236,17 @@ export function createUsageReader({ fetchImpl = globalThis.fetch, consoleClient,
         }
       }
       const billing = await viaBillingApi(auth, options?.signal ?? null)
+      // 缓存锚点取【完成时刻】：viaBillingApi 最坏可挂 15s，用请求起点的 now 会让 5s 的
+      // FAIL_TTL 在等待期间就过期、60s 的 OK_TTL 实际只剩 45s（实测两次慢失败连打 2 次上游）
+      const doneAt = Date.now()
       if (billing) {
-        billingCache = { at: now, by: who, value: billing, failedAt: 0 }
+        billingCache = { at: doneAt, by: who, value: billing, failedAt: 0 }
         return billing
       }
       // 失败时只保留【本账号】的旧值；把 A 的 value 挂到 B 名下 = 两条路径串账号
       billingCache = billingCache.by === who
-        ? { ...billingCache, failedAt: now }
-        : { at: 0, by: who, value: null, failedAt: now }
+        ? { ...billingCache, failedAt: doneAt }
+        : { at: 0, by: who, value: null, failedAt: doneAt }
       return {
         plan: "",
         user: whoOf(auth),

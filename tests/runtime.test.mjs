@@ -941,8 +941,8 @@ test("errors：200 信封 / 字符串 error / capacity 上下文 / plan gate 错
   assert.equal(plan.kept, true)
 })
 
-test("credstore：损坏文件保全不静默抹掉；mintedAt 拒绝旧 Cookie 覆盖（P0）", async () => {
-  const { latestRefresh, saveRefresh } = await import("../src/credstore.mjs")
+test("credstore：损坏文件保全不静默抹掉；候选环保留新旧两枚（0.3.8 取代 mintedAt 拒绝）", async () => {
+  const { latestRefresh, saveRefresh, latestEntry } = await import("../src/credstore.mjs")
   const path = join(tmpdir(), "magpie-crowllm-cred-" + Date.now() + ".json")
   saveRefresh("sk-a", "aaaaaaaaaaaaaaaa", path, 1000)
   writeFileSync(path, "{ broken json")
@@ -952,10 +952,13 @@ test("credstore：损坏文件保全不静默抹掉；mintedAt 拒绝旧 Cookie 
   const kept = readdirSync(tmpdir()).filter((x) => x.startsWith(basename(path)) && x.includes(".corrupt-"))
   assert.equal(kept.length, 1)
   assert.match(readFileSync(join(tmpdir(), kept[0]), "utf8"), /broken json/)
-  // 单调铸造时刻：先铸的旧值后落盘也不许盖掉活链
+  // 服务端轮换顺序客户端不可知：旧值不丢弃，只作为候选留在环里由 401 淘汰
   saveRefresh("sk-a", "cccccccccccccccc", path, 2000)
   saveRefresh("sk-a", "dddddddddddddddd", path, 1000)
-  assert.equal(latestRefresh("sk-a", path), "cccccccccccccccc")
+  const entry = latestEntry("sk-a", path)
+  assert.equal(entry.refresh, "dddddddddddddddd", "最后落盘的那枚是主值")
+  const ring = entry.candidates.map((c) => c.refresh)
+  assert.ok(ring.includes("cccccccccccccccc") && ring.includes("dddddddddddddddd"), `两枚都必须在环里，实测 ${ring}`)
   for (const f of readdirSync(tmpdir()).filter((x) => x.startsWith(basename(path)))) unlinkSync(join(tmpdir(), f))
 })
 
@@ -1193,15 +1196,15 @@ test("credstore：陈旧锁（死 pid）可抢，写完只删自己的锁；拒�
   saveRefresh("sk-lock", "eeeeeeeeeeeeeeee", path, 5000)
   assert.equal(latestRefresh("sk-lock", path), "eeeeeeeeeeeeeeee")
   assert.ok(!readdirSync(tmpdir()).includes(basename(path) + ".lock"), "锁必须释放")
-  // 拒绝旧铸造时刻覆盖时 updatedAt 不许被 bump（死链不续命）
+  // 候选环：不按时间戳拒绝，旧值留在环里由 401 淘汰，主值取最后落盘的那枚
   const before = JSON.parse(readFileSync(path, "utf8"))
   const fp = Object.keys(before)[0]
-  const oldUpdated = before[fp].updatedAt
   await new Promise((r) => setTimeout(r, 10))
   saveRefresh("sk-lock", "ffffffffffffffff", path, 1000)
   const after = JSON.parse(readFileSync(path, "utf8"))
-  assert.equal(after[fp].refresh, "eeeeeeeeeeeeeeee")
-  assert.equal(after[fp].updatedAt, oldUpdated, "拒绝覆盖不得 bump updatedAt")
+  assert.equal(after[fp].refresh, "ffffffffffffffff")
+  const ring = after[fp].candidates.map((c) => c.refresh)
+  assert.ok(ring.includes("eeeeeeeeeeeeeeee") && ring.includes("ffffffffffffffff"), `两枚都保留，实测 ${ring}`)
   for (const f of readdirSync(tmpdir()).filter((x) => x.startsWith(basename(path)))) unlinkSync(join(tmpdir(), f))
 })
 
@@ -1225,23 +1228,24 @@ test("credstore：新鲜活锁竞争 → 等待后放弃落盘，绝不裸跑临
   for (const f of readdirSync(tmpdir()).filter((x) => x.startsWith(basename(path)))) unlinkSync(join(tmpdir(), f))
 })
 
-test("session：mint 前重读 credstore —— 别的进程轮换出的新 Cookie 必须用上（跨进程假 401）", async () => {
+test("session：内存值已死时，别的进程轮换出的新 Cookie 必须被尝试（跨进程假 401）", async () => {
   const path = join(tmpdir(), "crowllm-sess-" + Date.now() + ".json")
   const cred = "refreshcookieAAAA1234"
   saveRefresh(cred, "cookieV1aaaaaaaaaaaa", path, 1000)
-  let seenCookie = ""
+  const seen = []
   const session = createConsoleSession({
     credential: cred, credPath: path,
     fetchImpl: async (url, init) => {
-      seenCookie = init.headers.cookie
+      const c = String(init.headers.cookie).replace("new_api_refresh=", "")
+      seen.push(c)
+      // 只有 V2 活着（模拟另一进程已轮换、V1 被站点作废）
+      if (c !== "cookieV2bbbbbbbbbbbb") return json({ message: "refresh token expired" }, 401)
       return json({ data: { access_token: jwtOf(Math.floor(Date.now() / 1000) + 900), access_expires_at: Math.floor(Date.now() / 1000) + 900 } })
     },
   })
-  await session.accessToken()
-  assert.ok(seenCookie.includes("cookieV1aaaaaaaaaaaa"))
   saveRefresh(cred, "cookieV2bbbbbbbbbbbb", path, Date.now())   // 另一进程轮换落盘
-  await session.accessToken({ force: true })
-  assert.ok(seenCookie.includes("cookieV2bbbbbbbbbbbb"), "mint 前必须重读盘，否则两枚候选全是死值")
+  await session.accessToken()
+  assert.ok(seen.includes("cookieV2bbbbbbbbbbbb"), `盘上活链必须被尝试，实测 ${seen}`)
   for (const f of readdirSync(tmpdir()).filter((x) => x.startsWith(basename(path)))) unlinkSync(join(tmpdir(), f))
 })
 
@@ -1394,25 +1398,28 @@ test("session：落盘失败后内存活链不许被盘上旧死值覆盖（0.3.
   saveRefresh(cred, "cookieV1aaaaaaaaaaaa", path, 1000)
   let seenCookie = ""
   let n = 0
+  let dead = ""
   const session = createConsoleSession({
     credential: cred, credPath: path,
     persist: async () => { throw new Error("disk on fire") },   // 落盘必失败
     fetchImpl: async (url, init) => {
       seenCookie = init.headers.cookie
       n++
+      if (dead && seenCookie.includes(dead)) return json({ message: "refresh token expired" }, 401)
       const headers = n === 1 ? { "set-cookie": "new_api_refresh=cookieV2bbbbbbbbbbbb; Path=/api/user/auth; HttpOnly" } : {}
       return new Response(JSON.stringify({ data: { access_token: jwtOf(Math.floor(Date.now() / 1000) + 900), access_expires_at: Math.floor(Date.now() / 1000) + 900 } }), { status: 200, headers })
     },
   })
   await session.accessToken()
   assert.ok(seenCookie.includes("cookieV1aaaaaaaaaaaa"))
-  // 盘上仍是 V1@1000（落盘失败）；内存是 V2@刚才 —— 重读不许拿 V1 盖掉 V2
+  // 盘上仍是 V1@1000（落盘失败）；内存是 V2 —— 必须先用内存活链，不许退回盘上死值
   await session.accessToken({ force: true })
   assert.ok(seenCookie.includes("cookieV2bbbbbbbbbbbb"), "内存活链被盘上死值覆盖 = 假 401")
-  // 但【更新的】盘值（别的进程轮换）仍要采纳
+  // 内存值也失效时，盘上另一进程轮换出的值仍要能接上
   saveRefresh(cred, "cookieV3cccccccccccc", path, Date.now() + 1000)
+  dead = "cookieV2bbbbbbbbbbbb"
   await session.accessToken({ force: true })
-  assert.ok(seenCookie.includes("cookieV3cccccccccccc"), "更新的盘值仍须采纳")
+  assert.ok(seenCookie.includes("cookieV3cccccccccccc"), "内存值失效后，盘上活链仍须被尝试")
   for (const f of readdirSync(tmpdir()).filter((x) => x.startsWith(basename(path)))) unlinkSync(join(tmpdir(), f))
 })
 
@@ -2030,26 +2037,133 @@ test("relay：二进制直通首块后宿主 abort —— 上游 cancel + 快速
   assert.equal(cancelled, 1, "上游 reader 必须被 cancel，连接不许泄漏")
 })
 
-test("session：跨进程慢 mint 倒挂 —— mintedAt 取完成时刻，后完成的活链不被先完成的死链压住（B3 残余回归）", async () => {
+test("session：候选环 —— 响应完成顺序与服务端轮换顺序无关，两枚都保留，重启都能换到令牌", async () => {
   const { mkdtempSync } = await import("node:fs")
   const { latestEntry } = await import("../src/credstore.mjs")
-  const dir = mkdtempSync(join(tmpdir(), "crowllm-b3-"))
+  const dir = mkdtempSync(join(tmpdir(), "crowllm-ring-"))
   const credPath = join(dir, "session.json")
-  const cred = "refreshB3cookie0000"
+  const cred = "refreshB3ring000001"
   const mk = (cookie) => {
     const exp = Math.floor(Date.now() / 1000) + 900
     return json({ data: { access_token: jwtOf(exp), access_expires_at: exp } }, 200, {
       "set-cookie": `new_api_refresh=${cookie}; Path=/api/user/auth; HttpOnly`,
     })
   }
-  const sessionA = createConsoleSession({ credential: cred, credPath, fetchImpl: () => new Promise((r) => setTimeout(() => r(mk("cookieAlive000000")), 250)) })
-  const sessionB = createConsoleSession({ credential: cred, credPath, fetchImpl: () => new Promise((r) => setTimeout(() => r(mk("cookieDead0000000")), 20)) })
-  const pa = sessionA.accessToken()   // A 先发、慢完成（站点后处理 → 它的 cookie 才是活链）
+  // 客户端视角：A 慢完成(250ms)、B 快完成(20ms)。服务端轮换顺序客户端不可知 —— 两个方向都可能
+  const a = createConsoleSession({ credential: cred, credPath, fetchImpl: () => new Promise((r) => setTimeout(() => r(mk("cookieSlow0000001")), 250)) })
+  const b = createConsoleSession({ credential: cred, credPath, fetchImpl: () => new Promise((r) => setTimeout(() => r(mk("cookieFast0000002")), 20)) })
+  const pa = a.accessToken()
   await new Promise((r) => setTimeout(r, 30))
-  const pb = sessionB.accessToken()   // B 后发、快完成（死链）
+  const pb = b.accessToken()
   await Promise.all([pa, pb])
-  const disk = latestEntry(cred, credPath)
-  assert.equal(disk.refresh, "cookieAlive000000", `盘上必须是后完成的活链（起点 stamp 旧实现会留死链，实测 ${disk.refresh}）`)
+  const ring = (latestEntry(cred, credPath)?.candidates ?? []).map((c) => c.refresh)
+  assert.ok(ring.includes("cookieSlow0000001") && ring.includes("cookieFast0000002"), `两枚都必须在环里（时间戳猜不出服务端顺序），实测 ${ring}`)
+  // 重启后：无论服务端最后处理的是哪一枚，都必须能换到令牌
+  for (const alive of ["cookieSlow0000001", "cookieFast0000002"]) {
+    const s = createConsoleSession({
+      credential: cred, credPath,
+      fetchImpl: (u, init) => {
+        const c = String(init?.headers?.cookie ?? "")
+        return Promise.resolve(c.includes(alive) ? mk("rotatedValue00000") : json({ message: "refresh token expired" }, 401))
+      },
+    })
+    const tok = await s.accessToken()
+    assert.ok(tok, `活链 ${alive} 必须能换到令牌`)
+  }
+})
+
+test("session：无轮换回退后，盘上更早铸的活 cookie 仍必须被尝试（采纳守卫回归）", async () => {
+  const { mkdtempSync } = await import("node:fs")
+  const { saveRefresh } = await import("../src/credstore.mjs")
+  const dir = mkdtempSync(join(tmpdir(), "crowllm-adopt-"))
+  const credPath = join(dir, "session.json")
+  const cred = "adoptCookie00000001"
+  const exp = Math.floor(Date.now() / 1000) + 900
+  const ok = () => json({ data: { access_token: jwtOf(exp), access_expires_at: exp } })
+  saveRefresh(cred, "cookieDead0000001", credPath, Date.now() - 10_000)
+  let phase = 1
+  const seen = []
+  const s = createConsoleSession({
+    credential: cred, credPath,
+    fetchImpl: (u, init) => {
+      const c = String(init?.headers?.cookie ?? "").replace(/^new_api_refresh=/, "")
+      seen.push(`${phase}:${c}`)
+      if (phase === 1) return Promise.resolve(c === cred ? ok() : json({ message: "expired" }, 401))
+      return Promise.resolve(c === "cookieLive0000001" ? ok() : json({ message: "expired" }, 401))
+    },
+  })
+  await s.accessToken()
+  saveRefresh(cred, "cookieLive0000001", credPath, Date.now() - 5_000)   // 另一进程更早完成
+  phase = 2
+  await s.accessToken({ force: true })
+  assert.ok(seen.some((x) => x.endsWith("cookieLive0000001")), `活链必须被尝试，实测 ${seen}`)
+})
+
+test("credstore：候选环追加去重并封顶 4 枚；旧条目（无 candidates）仍可读", async () => {
+  const { mkdtempSync, writeFileSync } = await import("node:fs")
+  const { saveRefresh, latestEntry, fingerprint } = await import("../src/credstore.mjs")
+  const dir = mkdtempSync(join(tmpdir(), "crowllm-ring2-"))
+  const credPath = join(dir, "s.json")
+  const cred = "ringCredential000001"
+  for (const v of ["cookieA0000000001", "cookieB0000000002", "cookieC0000000003", "cookieD0000000004", "cookieE0000000005"]) saveRefresh(cred, v, credPath, Date.now())
+  const e = latestEntry(cred, credPath)
+  assert.equal(e.candidates.length, 4, "封顶 4 枚")
+  assert.equal(e.candidates[0].refresh, "cookieE0000000005", "最新在最前")
+  assert.ok(!e.candidates.some((c) => c.refresh === "cookieA0000000001"), "最旧的被挤出")
+  saveRefresh(cred, "cookieE0000000005", credPath, Date.now())
+  assert.equal(latestEntry(cred, credPath).candidates.filter((c) => c.refresh === "cookieE0000000005").length, 1, "重复值不重复入环")
+  // 0.3.8 之前的旧形状：只有 refresh/mintedAt
+  const legacy = join(dir, "legacy.json")
+  writeFileSync(legacy, JSON.stringify({ [fingerprint(cred)]: { refresh: "legacyCookie00001", mintedAt: 1 } }))
+  assert.equal(latestEntry(cred, legacy).refresh, "legacyCookie00001")
+})
+
+test("relay：多行 data: 错误事件按真实码归一，不许 200 透传（F3 回归）", async () => {
+  const { createRelay } = await import("../src/relay.mjs")
+  const body = new ReadableStream({ start(c) {
+    c.enqueue(new TextEncoder().encode('data: {"error":{"code":401,\n'))
+    c.enqueue(new TextEncoder().encode('data: "message":"This API key is not valid"}}\n\n'))
+    c.close()
+  } })
+  const relay = createRelay({
+    fetchImpl: async () => new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } }),
+    getAuth: async () => ({}), tokenOf: () => "sk-test",
+  })
+  const res = await relay("https://crowllm.com/v1/chat/completions", { method: "POST", body: '{"stream":true}' })
+  assert.equal(res.status, 401, `多行错误事件被吞成 ${res.status}`)
+})
+
+test("relay：多行 data: 的正常帧仍按 200 SSE 透传（F3 修复不误伤）", async () => {
+  const { createRelay } = await import("../src/relay.mjs")
+  const body = new ReadableStream({ start(c) {
+    c.enqueue(new TextEncoder().encode('data: {"choices":[{"index":0,\n'))
+    c.enqueue(new TextEncoder().encode('data: "delta":{"content":"hi"}}]}\n\ndata: [DONE]\n\n'))
+    c.close()
+  } })
+  const relay = createRelay({
+    fetchImpl: async () => new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } }),
+    getAuth: async () => ({}), tokenOf: () => "sk-test",
+  })
+  const res = await relay("https://crowllm.com/v1/chat/completions", { method: "POST", body: '{"stream":true}' })
+  assert.equal(res.status, 200)
+  assert.match(res.headers.get("content-type"), /event-stream/)
+  const text = await res.text()
+  assert.match(text, /"content":"hi"/)
+})
+
+test("usage：账单慢失败后 5s 节流必须真的生效（FAIL_TTL 锚点取完成时刻）", async () => {
+  const { createUsageReader } = await import("../src/usage.mjs")
+  let calls = 0
+  const reader = createUsageReader({
+    consoleClient: {},
+    fetchImpl: async () => { calls++; await new Promise((r) => setTimeout(r, 5200)); return json({ message: "boom" }, 500) },
+  })
+  const auth = { key: "sk-test-0123456789abcdef0123456789abcdef" }
+  const t0 = Date.now()
+  await reader.read(async () => auth, "crowllm", {})
+  await reader.read(async () => auth, "crowllm", {})
+  const ms = Date.now() - t0
+  assert.equal(calls, 1, `慢失败后 5s 内不许重打上游，实测 ${calls} 次 / ${ms}ms`)
 })
 
 test("errors：401 + 欠费文案（无认证词）归 429 noRetry，不是会话失效（F4 回归）", async () => {

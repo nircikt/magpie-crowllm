@@ -75,7 +75,10 @@ function withLock(path, fn) {
       const raw = readFileSync(lock, "utf8")
       const [pid, ts] = raw.trim().split(/\s+/).map(Number)
       let alive = false
-      try { process.kill(pid, 0); alive = true } catch { alive = false }
+      // ESRCH = 进程不存在；EPERM/其它 = 存在但无权发信号（Windows 上对活进程常见）→ 仍算活着，
+      // 否则会把别的进程正在持有的锁判死抢走，两边同时写同一个账本。
+      try { process.kill(pid, 0); alive = true }
+      catch (error) { alive = Number.isFinite(pid) && error?.code !== "ESRCH" }
       return Date.now() - (ts || 0) > 10_000 || !alive ? raw : null
     } catch { return null }
   }
@@ -122,15 +125,26 @@ export function saveDerivedKey(credential, key, path = DEFAULT_CRED_PATH) {
   return writeEntry(credential, { derivedKey: value }, path)
 }
 
-// mintedAt：这枚 Cookie 的铸造时刻。并发/跨进程刷新时，先铸的旧值可能后落盘，
-// 把活链盖掉（P0 实测）——只接受铸造时刻更新的 refresh。
+// mintedAt：这枚 Cookie 的铸造时刻，只作候选环内的排序提示。
+// 【不做「谁更新」的拒绝判断】—— 站点刷新链是单次有效的：每换一次，旧值立刻作废，
+// 活链是【服务端最后处理】的那一枚。而客户端只能看到响应到达顺序，先发后完成的请求
+// 完全可能才是活链（实测倒挂），任何本地时间戳判断都会在某一方向上留下死链 → 假 401。
+// 因此保存最近 N 枚候选，由 401 自然淘汰死值（0.3.8 候选环）。
+const MAX_CANDIDATES = 4
+
 export function saveRefresh(credential, refresh, path = DEFAULT_CRED_PATH, mintedAt = Date.now()) {
   const value = String(refresh ?? "").trim()
   if (!value) return
   return writeEntry(credential, { refresh: value, mintedAt }, path, (old) => {
-    // 拒绝旧铸造时刻覆盖时【不要】bump updatedAt：那会给死链续命，挤掉活跃账号的条目
-    if (old?.refresh && Number(old?.mintedAt ?? 0) > mintedAt) return { ...old }
-    return null
+    const prev = Array.isArray(old?.candidates) ? old.candidates : []
+    const ring = [{ refresh: value, mintedAt }, ...prev.filter((c) => c && typeof c.refresh === "string" && c.refresh !== value)]
+    return {
+      ...(old ?? {}),
+      refresh: value,
+      mintedAt,
+      candidates: ring.slice(0, MAX_CANDIDATES),
+      updatedAt: new Date(Date.now()).toISOString(),
+    }
   })
 }
 
