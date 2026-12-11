@@ -1,5 +1,37 @@
 # CHANGELOG
 
+## 0.2.1 — 2026-12-11
+
+真 key 实测出来的两个「列表骗人」问题，连带把目录口径定死。
+
+### 实测（真 key，2026-12-11 19:36）
+
+```
+glm-4.7-flash:free   200 ok  964 ms
+deepseek-v4.1-flash-1017  503 No provider is serving deepseek-v4.1-flash-1017 for your plan right now.
+glm-4.7-flash             503 No provider is serving glm-4.7-flash for your plan right now.
+qwen3.8-max-thinking      503 No provider is serving qwen3.8-max-thinking for your plan right now.
+```
+
+- `/v1/models` 匿名给 **144** 个 id，但其中 **48 个没有定价行，任何分组都调不动**
+- `/api/pricing` 给 **96** 条可售模型（含 4 个 `crow/auto` 路由），`enable_groups` 才是「这个账号能调什么」的判据
+- 本站 free 账号：96 条里只有 **24** 条属于 `free` 分组（20 个免费 + 4 个可用赠金付费），
+  连 9.96 USD 赠金也买不动 `pro` 分组的模型
+
+### 改法
+
+- `src/models.generated.mjs` 改为「按定价表生成」，新增 `PRICED_IDS` / `DROPPED_IDS`；
+  `scripts/gen-models.mjs` 也从工作区挪进仓库（`node scripts/gen-models.mjs` 可复现）
+- `provider.mjs` 只暴露 `PRICED_IDS` 里的模型（静态 96，不再是 144）
+- `catalog.mjs` 按账号分组过滤：知道 `group` 后只下发 `enable_groups` 含该组的模型
+  （日志会打 `catalog: 72 models are outside group "free" and were hidden`），分组一变自动作废缓存
+- `errors.mjs`：`No provider is serving … for your plan` → **404 model_unavailable**（搁置该模型，
+  不再 60s 重试，也不动账号）—— 这正是之前网关侧偶发 60s 卡顿的来源
+
+### 测试
+
+- 42 条（新增：分组过滤 + 无定价行 id 不进目录）；`scripts/check.mjs` 17 项全过（静态 96 / 免费 20 / 63 带 context）
+
 ## 0.2.0 — 2026-12-11
 
 按 dsh-plugin-dev 交付自检做的全面体检，修掉 6 个能真打死用户的问题（每条都有回归用例）。

@@ -33,12 +33,13 @@ function rowFromPricing(entry) {
   }
 }
 
-export function createCatalog({ fetchImpl = globalThis.fetch, base = "https://crowllm.com", log = () => {}, userAgent = USER_AGENT } = {}) {
+export function createCatalog({ fetchImpl = globalThis.fetch, base = "https://crowllm.com", log = () => {}, userAgent = USER_AGENT, groupProvider = null } = {}) {
   let last = 0
   let failedAt = 0
   let models = null
   let inflight = null
   let meta = { pricingVersion: "", fetchedAt: "" }
+  let loadedGroup = null
 
   // /v1/models 实测**匿名可读**（200，144 条），是「上游现有 id」的权威列表；
   // /api/pricing 给价格与事实但只覆盖 95 条（含 4 个 crow/auto 路由模型）。
@@ -56,23 +57,26 @@ export function createCatalog({ fetchImpl = globalThis.fetch, base = "https://cr
       const payload = await pricingRes.json()
       const rows = Array.isArray(payload?.data) ? payload.data : []
       if (rows.length === 0) throw new Error("pricing empty")
+      // `/v1/models` 会列出「没有定价行、任何分组都调不动」的变体（实测 144 条里有 120 多条
+      // 真调用返回 503 No provider is serving … for your plan），所以目录以定价表为准；
+      // 知道账号分组时再按 enable_groups 过滤，列表里只留真能调的。
+      const group = loadedGroup ?? ""
       const out = {}
+      let skipped = 0
       for (const entry of rows) {
+        const groups = entry.enable_groups ?? []
+        if (group && groups.length && !groups.includes(group)) { skipped += 1; continue }
         const row = rowFromPricing(entry)
         out[row.id] = modelEntry({ ...row, context: row.context ?? 0 }, { dynamic: true })
       }
-      let liveIds = []
+      if (skipped) log(`catalog: ${skipped} models are outside group "${group}" and were hidden`)
+      // /v1/models 只用来记录「上游还认哪些 id」，不再并入目录（那些无定价行的 id 调不动）
+      let liveIds = 0
       if (modelsRes?.ok) {
         const list = await modelsRes.json().catch(() => null)
-        liveIds = (Array.isArray(list?.data) ? list.data : []).map((x) => String(x?.id ?? "")).filter(Boolean)
-        for (const id of liveIds) {
-          if (out[id]) continue
-          const base0 = byId.get(id) ?? { id, vendor: "", free: false, ratio: 0 }
-          out[id] = modelEntry({ ...base0, id, context: base0.context ?? 0 }, { dynamic: true })
-        }
+        liveIds = (Array.isArray(list?.data) ? list.data : []).filter((x) => x?.id).length
       }
-      // 静态表里存在但上游既不在 /v1/models 也不在 /api/pricing 的模型一律不并入（避免假模型）
-      return { models: out, version: String(payload?.pricing_version ?? ""), liveIds: liveIds.length }
+      return { models: out, version: String(payload?.pricing_version ?? ""), liveIds }
     } finally {
       clearTimeout(timer)
     }
@@ -81,6 +85,14 @@ export function createCatalog({ fetchImpl = globalThis.fetch, base = "https://cr
   return {
     async read() {
       const now = Date.now()
+      // 账号分组可能在第一次读目录之后才知道（config 早于登录）：分组一变就作废旧目录
+      const group = groupProvider ? await groupProvider().catch(() => "") : ""
+      if (group !== loadedGroup) {
+        loadedGroup = group
+        last = 0
+        failedAt = 0
+        if (group) log(`catalog: account group is "${group}"`, "debug")
+      }
       if (models && now - last < OK_TTL) return models
       // 失败节流对「有旧值」同样生效：否则站点一抖动，每次读目录都白等 12s（不只是打站点）
       if (failedAt && now - failedAt < FAIL_TTL) return models

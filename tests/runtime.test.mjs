@@ -41,7 +41,7 @@ test("config: 未登录也给全静态模型，免费货架 ≥10 且带真实 c
   const models = cfg.provider.crowllm.models
   const ids = Object.keys(models)
   assert.equal(ids.length, MODEL_ROWS.length)
-  assert.ok(ids.length >= 100, `only ${ids.length}`)
+  assert.ok(ids.length >= 90, `only ${ids.length}`)
   const free = ids.filter((id) => models[id].free)
   assert.ok(free.length >= 10, `free ${free.length}`)
   // 静态形态用 tool_call（不是 toolcall），capabilities 内恒为 toolcall
@@ -613,4 +613,32 @@ test("relay：容量类文案（无可用渠道）→ 503 可重试，不搁置�
   const res = await relay("https://crowllm.com/v1/chat/completions", { method: "POST", body: "{}" })
   assert.equal(res.status, 503)
   assert.equal(res.headers.get("x-magpie-sign-in"), "kept")
+})
+
+test("catalog：只列账号分组真能调的模型（计划外的不下发）", async () => {
+  const { createCatalog } = await import("../src/catalog.mjs")
+  let group = ""
+  const catalog = createCatalog({
+    groupProvider: async () => group,
+    fetchImpl: async (url) => {
+      const u = String(url)
+      if (u.includes("/api/pricing")) {
+        return json({
+          pricing_version: "test",
+          data: [
+            { model_name: "a:free", model_ratio: 0, model_price: 0, enable_groups: ["free", "pro"] },
+            { model_name: "b-pro-only", model_ratio: 1, model_price: 0, enable_groups: ["pro"] },
+            { model_name: "c-free", model_ratio: 0.2, model_price: 0, enable_groups: ["free"] },
+          ],
+        })
+      }
+      return json({ data: [{ id: "a:free" }, { id: "b-pro-only" }, { id: "zzz-unpriced" }] })
+    },
+  })
+  const all = await catalog.read()
+  assert.equal(Object.keys(all).length, 3, "分组未知时按定价表全给")
+  assert.equal(all["zzz-unpriced"], undefined, "没有定价行的 id 不进目录（调不动）")
+  group = "free"
+  const free = await catalog.read()
+  assert.deepEqual(Object.keys(free).sort(), ["a:free", "c-free"], "free 账号看不到 pro-only 模型")
 })

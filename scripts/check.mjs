@@ -100,7 +100,7 @@ check("model table", () => {
   const cfg = { provider: {} }
   stub.config(cfg)
   const models = Object.keys(cfg.provider.crowllm.models)
-  if (models.length < 100) throw new Error(`only ${models.length} static models`)
+  if (models.length < 90) throw new Error(`only ${models.length} static models`)
   const free = models.filter((id) => cfg.provider.crowllm.models[id].free)
   if (free.length < 10) throw new Error(`only ${free.length} free models`)
   const withCtx = models.filter((id) => cfg.provider.crowllm.models[id].limit?.context > 0)

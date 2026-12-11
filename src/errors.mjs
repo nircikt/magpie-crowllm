@@ -37,7 +37,9 @@ export function errorResponse(status, code, message, headers = {}) {
 // 厂商「模型级」错误 —— 命中即 404，只搁置该模型，绝不动账号
 // 注意：容量/排队类文案（no available channel / overloaded / 繁忙）**不是**模型下线，
 // 它们是可重试的上游过载，归 CAPACITY → 503（A8）
-const MODEL_ONLY = /model_not_found|model_not_support|unsupported_model|模型不存在|模型不支持|model is not available|not available for (?:this|your) (?:group|plan)|no such model/i
+// 实测（2026-12-11 真 key）：`503 {"message":"No provider is serving <id> for your plan right now. Try again later."}`
+// 这是「这个账号的计划/分组用不了这个模型」——搁置该模型即可，重试不会变好，更不该动账号。
+const MODEL_ONLY = /model_not_found|model_not_support|unsupported_model|模型不存在|模型不支持|model is not available|not available for (?:this|your) (?:group|plan)|no such model|no provider is serving/i
 // 上游过载/容量不足：可重试，不搁置模型、不动账号
 const CAPACITY = /no available channel|无可用渠道|overloaded|system busy|too many requests|capacity|繁忙|排队|service unavailable/i
 // 真正的账号级认证失败 —— 必须精确，且通常来自鉴权检查

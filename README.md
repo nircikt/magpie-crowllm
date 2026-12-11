@@ -126,10 +126,11 @@ magpie plugin add "D:\path\to\magpie-crowllm"
 
 ## 模型目录
 
-- 静态表 144 条（打包时从站点自身的 `/api/pricing` + `/v1/models` 生成，不是手写猜的）
-- 运行时**两者取并集**刷新：`/api/pricing`（匿名 200，价格 + 事实，95 条）∪ `/v1/models`
-  （匿名 200，144 条 id）→ 实测 **148 个模型**（多出来的是 4 个 `crow/auto*` 路由模型）。
-  上游新上模型不必等插件发版；10 分钟缓存，失败回退到上次结果 / 静态表
+- 静态表 **96 条**，只含站点 `/api/pricing` 里「有渠道、能卖」的模型（打包时由 `node scripts/gen-models.mjs` 生成）
+- `/v1/models` 匿名会多给 48 个**没有定价行**的 id，真 key 实测一律
+  `503 No provider is serving <id> for your plan right now` —— 这些不并入目录（会骗人）
+- 运行时再用账号分组过滤：`enable_groups` 里没有你的分组就不下发。本站 free 账号看到 **24** 个
+  （20 个免费 + 4 个可用赠金付费），pro 账号看到 96 个；10 分钟缓存，失败回退上次结果 / 静态表
 - 每条带：真实 context/output 长度、reasoning、tool_call、输入模态（text/image/audio/video/pdf）、
   美元单价（`model_ratio × 2 = $/1M` 输入，`× completion_ratio` 输出）、24h 成功率/延迟
 - 免费标记只给「定价 0 且在 free 分组（或 `:free` 后缀）」的 20 个模型 —— 不把"没定价行"的

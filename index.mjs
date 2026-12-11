@@ -64,7 +64,26 @@ export const CrowLLMPlugin = async (input = {}, options = {}) => {
   }
 
   const consoleClient = createConsole({ fetchImpl, base: BASE, tokenProvider: consoleTokenProvider })
-  const catalog = createCatalog({ fetchImpl, base: BASE, log: (m) => logger(m, "debug"), userAgent: USER_AGENT })
+  // 账号分组（free / pro / …）：定价表的 enable_groups 才是「这个账号真能调」的判据。
+  // 实测 free 账号对 pro-only 模型一律 503 No provider is serving … for your plan。
+  let groupCache = { at: 0, value: "" }
+  async function accountGroup() {
+    const now = Date.now()
+    if (groupCache.value && now - groupCache.at < 600_000) return groupCache.value
+    const auth = await authOrNull()
+    const token = auth ? consoleOf(auth) : ""
+    if (!token) return groupCache.value
+    try {
+      const self = await consoleClient.self({ token })
+      const group = typeof self?.group === "string" ? self.group : ""
+      if (group) groupCache = { at: now, value: group }
+      return group
+    } catch {
+      return groupCache.value
+    }
+  }
+
+  const catalog = createCatalog({ fetchImpl, base: BASE, log: (m) => logger(m, "debug"), userAgent: USER_AGENT, groupProvider: () => accountGroup() })
   const runner = createCrewRunner({ consoleClient, log: logger })
   const usageReader = createUsageReader({ fetchImpl, consoleClient, log: logger })
   const tools = createTools({ consoleClient, catalog, runner, log: logger, storePath: options?.storePath })

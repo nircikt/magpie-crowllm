@@ -2,7 +2,7 @@
 // 模型元数据真源：src/models.generated.mjs（由 scripts/gen-models.mjs 从
 // https://crowllm.com/api/pricing + /v1/models 生成，含官方 facts：context/output/modalities）
 import { createRequire } from "node:module"
-import { MODEL_ROWS } from "./models.generated.mjs"
+import { MODEL_ROWS, PRICED_IDS } from "./models.generated.mjs"
 
 export const PROVIDER = "crowllm"
 export const PROVIDER_NAME = "CrowLLM"      // JS 常量，非 magpie 契约；与 package.json magpie.name 同步
@@ -71,7 +71,9 @@ export function modelEntry(row, { dynamic = false } = {}) {
   }
 }
 
-export const MODEL_DEFS = MODEL_ROWS
+// 只把「可售」的模型交给宿主：/v1/models 里那些没有定价行的 id 真调用会 503（实测）
+const PRICED = new Set(PRICED_IDS ?? [])
+export const MODEL_DEFS = PRICED.size ? MODEL_ROWS.filter((r) => PRICED.has(r.id)) : MODEL_ROWS
 export { MODEL_ROWS }
 
 export const modelsForConfig = () => Object.fromEntries(MODEL_DEFS.map((d) => [d.id, modelEntry(d)]))
