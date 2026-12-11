@@ -80,6 +80,10 @@ export function createConsole({ fetchImpl = globalThis.fetch, base = "https://cr
     aff: (opts) => call("GET", "/api/user/aff", opts),
     logs: (opts) => call("GET", "/api/log/self?p=1&page_size=20&type=2", opts),
     logStat: (opts) => call("GET", "/api/log/self/stat", opts),
+    // 站点运行指标（匿名可读，必须带 model）：24h 成功率/延迟/请求数
+    perfMetrics: (model, opts) => call("GET", `/api/perf-metrics?model=${encodeURIComponent(model)}`, opts),
+    // 订阅套餐（匿名可读）：升级解锁其��分组用
+    subscriptionPlans: (opts) => call("GET", "/api/subscription/plans", opts),
 
     // ---- API key（sk-…）管理 ----------------------------------------------
     async listTokens({ token, signal, size = 50 } = {}) {

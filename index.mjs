@@ -2,7 +2,7 @@
 //
 //   · 登录：① 贴 sk- API key  ② 贴控制台令牌（自动复用/新建 sk- key，顺带拿到额度与活动权限）
 //   · 反代：/v1/chat/completions 等全部 /v1/* 原样透传（SSE 看门狗、二进制直通、业务码归一）
-//   · 目录：144 个模型的真实元数据（context/output/reasoning/toolcall/模态/美元单价/免费标记）
+//   · 目录：96 个可售模型的真实元数据，按账号分组过滤（free 账号 24 个）
 //   · 额度：钱包 + 赠金 + 订阅（控制台令牌），只有 key 时退回 /v1 账单兼容端点
 //   · 签到：Crew 每日免费转盘 + 里程碑 + 转帖（站点已关闭传统签到，活动才是真身）
 //   · 卡片动作：领今日奖励 / 转一次 / 打开 Crew
@@ -162,7 +162,7 @@ export const CrowLLMPlugin = async (input = {}, options = {}) => {
     auth: {
       provider: PROVIDER,
       icon: ICON,
-      maxConcurrency: 2,
+      maxConcurrency: 3,   // 实测（2026-12-11 真 key）：3 并发 200/200/200 · 5.7s；限流是每分钟窗口，与并发数无关
 
       methods: [
         {

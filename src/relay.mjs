@@ -49,7 +49,9 @@ async function sniffBusinessError(res) {
   }
   const repack = () => new Response(text, { status: res.status, statusText: res.statusText, headers: cleanHeaders(res.headers) })
   try {
-    const payload = JSON.parse(text)
+    let payload = JSON.parse(text)
+    // Gemini 错误信封是数组：[{"error":{code,message,status}}]
+    if (Array.isArray(payload) && payload[0]?.error) payload = payload[0]
     const code = payload?.code ?? payload?.error_code ?? payload?.error?.code
     const codeIsBad = code !== undefined && code !== null && !SUCCESS_CODES.has(String(code).toLowerCase())
     const errObjIsBad = payload?.error && typeof payload.error === "object" && !!(payload.error.message || payload.error.code)
@@ -224,8 +226,14 @@ export function createRelay({ fetchImpl, getAuth, tokenOf, getHeaders = () => ({
     // has invalid value"），连上游都碰不到，用户只看到「没有响应」。这里先净化，再判断。
     const token = headerSafe(raw)
     const url = new URL(input)
+    // Gemini 原生线必须落在 /v1beta：base 优先级是 loader.baseURL(/v1) > model.api.url，
+    // 宿主会把 :generateContent 拼到 /v1 下 —— 这里改回 /v1beta（上游实测两条路由都存在）
+    if (/:(stream)?[gG]enerateContent/.test(url.pathname) && url.pathname.startsWith("/v1/")) {
+      url.pathname = url.pathname.replace(/^\/v1\//, "/v1beta/")
+    }
     const path = url.pathname
-    const wantsSse = wantsStream(init)
+    // Gemini 的流不靠 body.stream，而是路径 :streamGenerateContent / ?alt=sse
+    const wantsSse = wantsStream(init) || /:streamGenerateContent/.test(path) || url.searchParams.get("alt") === "sse"
 
     if (!token) {
       const why = raw
@@ -266,9 +274,10 @@ export function createRelay({ fetchImpl, getAuth, tokenOf, getHeaders = () => ({
       let payload
       try { payload = JSON.parse(text) } catch { payload = { message: text.slice(0, 300) } }
       const err = asApiError(res.status, payload)
+      // 上游写 60 也不透传：免费通道是每分钟窗口，睡满 60 秒纯浪费（实测 usage.jsonl
+      // 5/45 次 429 造成 60s 空等）。封顶 10 秒，赶上新窗口概率更高，赶不上快速报错。
       const ra = Number(res.headers.get("retry-after") ?? 0)
-      if (ra > 0) err.retryAfter = ra
-      else if (err.status === 429 && !err.retryAfter) err.retryAfter = 60   // 站点实测默认 60
+      if (err.status === 429) err.retryAfter = Math.min(ra > 0 ? ra : 10, 10)
       return errorResponseOf(err)
     }
 

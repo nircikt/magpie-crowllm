@@ -1,5 +1,49 @@
 # CHANGELOG
 
+## 0.3.0 — 2026-12-11
+
+上一轮审计遗留问题的集中清偿：协议线、工具契约、多账号、并发、观测端点。
+
+### 协议（真 key 实测后接入）
+
+- **Responses 线验证通过**：`POST /v1/responses` 非流式 200（output "二"，usage 256 tokens）、
+  流式 SSE 200（response.created → … → response.completed 全事件链）。模型默认仍走
+  chat completions（全部模型可用且已验证），Responses 由 relay 原样透传给外部客户��。
+- **claude 模型 → `@ai-sdk/anthropic`**（原生 `/v1/messages`）；**gemini 模型 → `@ai-sdk/google`**
+  （原生 `/v1beta/models/{id}:streamGenerateContent?alt=sse`）。两条线路由与鉴权已实测存在
+  （Bearer / x-api-key / x-goog-api-key 都过鉴权闸门）；模型本身 pro-only，free 账号 503
+  plan gate —— **端到端成功调用需要 pro 账号，未验证**，pro 用户开箱即用。
+- relay 把宿主拼错基址的 `:generateContent` 从 `/v1` 纠正回 `/v1beta`（base 优先级
+  loader.baseURL > model.api.url，实测契约）；Gemini 数组错误信封 `[{error}]` 不再吞成 200；
+  `?alt=sse` / `:streamGenerateContent` 也按「要流」处理（裸 JSON 补 SSE 帧）。
+
+### 修的 bug
+
+- **retry-after 封顶补漏**：0.2.2 只封了 `asApiError` 默认值，relay 对上游响应头
+  `retry-after: 60` 仍原样透传（真 429 时用户还是干等 60 秒）。现在两条路都封顶 10 秒。
+- `The lane is busy right now`（responses 免费车道实测文案）归 503 容量 + kept，可重试。
+
+### 工具契约与多账号
+
+- 六个工具全部返回**普通对象**（dsh-plugin-dev §6 契约），不再 JSON.stringify 字符串。
+- `status/crew_status/crew_daily/quota/key` 新增 `account` 参数：多账号按名精确选择，
+  选不到报错并列出可用账号，绝不静默落到别的账号。
+- `crew_status`/`status` 补透传 `ctx.abort`（宿主 55s 信号）。
+
+### 能力与观测
+
+- `status` 新增：`modelsByGroup`（free 24 / pro 96 …）、`plans`（匿名 `/api/subscription/plans`，
+  10 分钟缓存）、`upgradeHint`（当前分组可用几个、升级解锁几个 —— 赠金买不动其他分���，实测）。
+- console 客户端接入 `/api/perf-metrics?model=`（必须带 model，400 实测）与 `/api/subscription/plans`。
+- `free_models` 每条带 `protocol`（openai/anthropic/gemini）；付费模型标 `costEstimated`。
+- `cost` 推算来源显式标注：`costEstimated: true`（ratio×2 标定），免费 0 是站点声明不标注。
+- `maxConcurrency` 2 → **3**（实测 3 并发 200/200/200 · 5.7s；限流是每分钟窗口，与并发无关）。
+
+### 测试
+
+49 条全绿（新增 7：协议 SDK 选择/推算标注、retry-after 透传封顶、gemini 路径纠正+SSE 补帧、
+数组错误信封、lane busy、工具对象契约+多账号选择）；`scripts/check.mjs` 17 项全过。
+
 ## 0.2.2 — 2026-12-11
 
 ### 429 等待时间砍到 10 秒（实测证据）

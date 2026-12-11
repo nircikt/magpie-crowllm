@@ -2,11 +2,14 @@
 //
 // 凭据来源：magpie 的 plugin-auth.json（与插件自己请求用同一份记录）。
 // 只读记录，不写；写凭据永远由登录/续期负责。
+// 契约（dsh-plugin-dev §6）：execute 返回**可 JSON 序列化的普通对象**，不是字符串；
+// ctx.abort（宿主 55s AbortSignal）必须透传到每一个网络调用。
 import { readFileSync } from "node:fs"
 import { homedir } from "node:os"
 import { join } from "node:path"
 
 import { PROVIDER, consoleOf, keyOf, maskKey, whoOf } from "./auth.mjs"
+import { MODEL_ROWS } from "./models.generated.mjs"
 import { money, usd } from "./usage.mjs"
 
 const DEFAULT_STORE = join(process.env.XDG_CONFIG_HOME || join(homedir(), ".config"), "magpie", "plugin-auth.json")
@@ -30,38 +33,98 @@ export function currentAccount(store) {
   return all.sort((a, b) => String(b.auth?.metadata?.savedAt ?? "").localeCompare(String(a.auth?.metadata?.savedAt ?? "")))[0]
 }
 
+// 多账号：want 为空取「最近保存」；否则按账号名（crowllm#x 的 x / 完整存储键 / who）精确匹配。
+// 匹配不到时把可用账号列出来，绝不静默落到别的账号上。
+export function pickAccount(store, want = "") {
+  const all = recordsOf(store)
+  const w = String(want ?? "").trim()
+  if (!w) return { rec: currentAccount(store), accounts: all.map((r) => r.key) }
+  const rec = all.find((r) => r.key === w || r.key === `${PROVIDER}#${w}` || String(whoOf(r.auth)) === w) ?? null
+  return { rec, accounts: all.map((r) => r.key) }
+}
+
+const ACCOUNT_ARG = {
+  type: "string",
+  description: "多账号时选哪个（账号名，即 crowllm# 后面那段；缺省用最近保存的账号）",
+}
+
 const NO_CONSOLE =
   "这个账号只有 sk- key：读额度、领 Crew 奖励、管理 key 都需要控制台令牌。到 crowllm.com 登录 → DevTools → Network 里任取一条 /api/* 请求 → 复制 Authorization 的 Bearer 值 → 在 magpie 里用「控制台令牌」方式再登录一次"
 
+// 静态表按分组数一数：给「升级能解锁多少模型」的提���（free 24 / pro 96 …）
+function groupCounts() {
+  const out = {}
+  for (const row of MODEL_ROWS) {
+    for (const g of row.groups ?? []) out[g] = (out[g] ?? 0) + 1
+  }
+  return out
+}
+
+const PROTOCOL_OF = { "@ai-sdk/anthropic": "anthropic", "@ai-sdk/google": "gemini" }
+
 export function createTools({ consoleClient, catalog, runner, storePath = DEFAULT_STORE, log = () => {} } = {}) {
-  function account() {
+  function account(want = "") {
     const store = readStore(storePath)
-    const rec = currentAccount(store)
-    return rec ? { auth: rec.auth, accountKey: rec.key, key: keyOf(rec.auth), consoleToken: consoleOf(rec.auth) } : null
+    const { rec, accounts } = pickAccount(store, want)
+    if (!rec) return { acc: null, accounts }
+    return {
+      acc: { auth: rec.auth, accountKey: rec.key, key: keyOf(rec.auth), consoleToken: consoleOf(rec.auth) },
+      accounts,
+    }
+  }
+  const noAccount = (want, accounts) => ({
+    ok: false,
+    error: want
+      ? `没有叫 "${want}" 的 CrowLLM 账号（可用：${accounts.join(", ") || "无"}）`
+      : "CrowLLM 未登录",
+    accounts,
+  })
+
+  // 订阅套餐（匿名可读）：10 分钟缓存，失败不挡主输出
+  let plansCache = { at: 0, value: null }
+  async function plans(signal) {
+    const now = Date.now()
+    if (plansCache.value && now - plansCache.at < 600_000) return plansCache.value
+    try {
+      const data = await consoleClient.subscriptionPlans({ signal })
+      const rows = (Array.isArray(data) ? data : []).map((x) => x?.plan).filter((p) => p && p.enabled !== false)
+      const value = rows.map((p) => ({
+        title: p.title,
+        priceUsd: Number(p.price_amount ?? 0),
+        per: `${p.duration_value ?? 1} ${p.duration_unit ?? "month"}`,
+      }))
+      plansCache = { at: now, value }
+      return value
+    } catch {
+      return plansCache.value
+    }
   }
 
   return {
     status: {
-      description: "查看当前 CrowLLM 账号：登录方式、sk- key（打码）、是否有控制台令牌、分组、钱包余额、模型数量、定价版本。",
-      args: { type: "object", properties: {}, additionalProperties: false },
-      async execute() {
-        const acc = account()
-        if (!acc) return JSON.stringify({ signedIn: false, site: "https://crowllm.com", hint: "在 magpie 里登录 CrowLLM：贴 sk- key，或用「控制台令牌」方式一次性自动建 key" })
+      description: "查看 CrowLLM 账号：登录方式、sk- key（打码）、分组、钱包余额、模型数量；附站点分组模型数与订阅套餐（升级能解锁多少模型）。",
+      args: { type: "object", properties: { account: ACCOUNT_ARG }, additionalProperties: false },
+      async execute(args, ctx = {}) {
+        const { acc, accounts } = account(args?.account)
+        if (!acc) {
+          return { signedIn: false, site: "https://crowllm.com", hint: "在 magpie 里登录 CrowLLM：贴 sk- key，或用「刷新 Cookie」方式长期登录", accounts }
+        }
         const meta = catalog.meta()
         const out = {
           signedIn: true,
           site: "https://crowllm.com",
-          account: `crowllm#${whoOf(acc.auth)}`,
+          account: acc.accountKey,
           who: whoOf(acc.auth),
           apiKey: maskKey(acc.key),
           hasConsoleToken: Boolean(acc.consoleToken),
           group: acc.auth?.metadata?.user?.group ?? "",
           models: meta.count,
           pricingVersion: meta.pricingVersion || "",
+          modelsByGroup: groupCounts(),
         }
         if (acc.consoleToken) {
           try {
-            const self = await consoleClient.self({ token: acc.consoleToken })
+            const self = await consoleClient.self({ token: acc.consoleToken, signal: ctx.abort })
             out.walletUsd = Math.round(usd(self?.quota) * 100) / 100
             out.giftUsd = Math.round(usd(self?.earned_quota) * 100) / 100
             out.group = self?.group ?? out.group
@@ -69,12 +132,18 @@ export function createTools({ consoleClient, catalog, runner, storePath = DEFAUL
             out.consoleError = String(error?.message ?? error)
           }
         }
-        return JSON.stringify(out)
+        const p = await plans(ctx.abort)
+        if (p?.length) out.plans = p
+        if (out.group && out.modelsByGroup[out.group] != null) {
+          const bigger = Object.entries(out.modelsByGroup).filter(([g, n]) => g !== out.group && n > out.modelsByGroup[out.group])
+          if (bigger.length) out.upgradeHint = `当前 ${out.group} 分组可用 ${out.modelsByGroup[out.group]} 个模型；${bigger.map(([g, n]) => `${g} 有 ${n} 个`).join("、")}（赠金买不动其他分组的模型，实测）`
+        }
+        return out
       },
     },
 
     free_models: {
-      description: "列出 CrowLLM 的免费货架（价格 0 且在 free 分组），含上下文长度与是否支持工具调用；include_paid=true 时附上前 N 个付费模型。",
+      description: "列出 CrowLLM 的免费货架（价格 0 且在 free 分组），含上下文长度、协议与是否支持工具调用；include_paid=true 时附上前 N 个付费模型。",
       args: {
         type: "object",
         properties: {
@@ -85,31 +154,33 @@ export function createTools({ consoleClient, catalog, runner, storePath = DEFAUL
       async execute(args) {
         const live = await catalog.read()
         const rows = catalog.entries(live)
-        const free = rows.filter((m) => m.free).map((m) => ({
+        const brief = (m) => ({
           id: m.id,
           context: m.limit?.context ?? null,
           output: m.limit?.output ?? null,
           toolcall: m.capabilities?.toolcall ?? true,
           input: m.modalities?.input ?? ["text"],
-        }))
+          protocol: PROTOCOL_OF[m.api?.npm] ?? "openai",
+        })
+        const free = rows.filter((m) => m.free).map(brief)
         const out = { count: free.length, free, source: catalog.meta() }
         if (args?.include_paid === true) {
-          out.paid = rows.filter((m) => !m.free).slice(0, 40).map((m) => ({ id: m.id, cost: m.cost ?? null }))
+          out.paid = rows.filter((m) => !m.free).slice(0, 40).map((m) => ({ id: m.id, cost: m.cost ?? null, costEstimated: m.costEstimated === true }))
         }
-        return JSON.stringify(out)
+        return out
       },
     },
 
     crew_status: {
       description: "CrowLLM Crew 活动状态：是否开放、奖池、今日免费转盘是否可领、已入账/已用转数、已完成任务、还要真人停留的关注任务、下次重置时间（UTC 日界）。",
-      args: { type: "object", properties: {}, additionalProperties: false },
-      async execute() {
-        const acc = account()
+      args: { type: "object", properties: { account: ACCOUNT_ARG }, additionalProperties: false },
+      async execute(args, ctx = {}) {
+        const { acc, accounts } = account(args?.account)
         let status
         try {
-          status = await consoleClient.crewStatus({ token: acc?.consoleToken })
+          status = await consoleClient.crewStatus({ token: acc?.consoleToken, signal: ctx.abort })
         } catch (error) {
-          return JSON.stringify({ ok: false, error: String(error?.message ?? error) })
+          return { ok: false, error: String(error?.message ?? error) }
         }
         const out = {
           ok: true,
@@ -122,11 +193,12 @@ export function createTools({ consoleClient, catalog, runner, storePath = DEFAUL
           pendingVisits: [],
         }
         if (!acc?.consoleToken) {
-          out.hint = NO_CONSOLE
-          return JSON.stringify(out, null, 2)
+          out.hint = acc ? NO_CONSOLE : "CrowLLM 未登录（活动状态本身匿名可读）"
+          out.accounts = accounts
+          return out
         }
         try {
-          const wheel = await consoleClient.crewWheel({ token: acc.consoleToken })
+          const wheel = await consoleClient.crewWheel({ token: acc.consoleToken, signal: ctx.abort })
           const bank = wheel?.bank ?? {}
           out.bank = {
             small: { earned: bank?.small?.earned ?? 0, spent: bank?.small?.spent ?? 0 },
@@ -142,7 +214,7 @@ export function createTools({ consoleClient, catalog, runner, storePath = DEFAUL
         } catch (error) {
           out.wheelError = String(error?.message ?? error)
         }
-        return JSON.stringify(out, null, 2)
+        return out
       },
     },
 
@@ -152,19 +224,20 @@ export function createTools({ consoleClient, catalog, runner, storePath = DEFAUL
         type: "object",
         properties: {
           max_spins: { type: "integer", description: "本次最多转几次小转盘（1-10，默认 10）", minimum: 1, maximum: 10 },
+          account: ACCOUNT_ARG,
         },
         additionalProperties: false,
       },
       async execute(args, ctx = {}) {
-        const acc = account()
-        if (!acc) return JSON.stringify({ ok: false, error: "CrowLLM 未登录" })
-        if (!acc.consoleToken) return JSON.stringify({ ok: false, error: NO_CONSOLE })
+        const { acc, accounts } = account(args?.account)
+        if (!acc) return noAccount(args?.account, accounts)
+        if (!acc.consoleToken) return { ok: false, error: NO_CONSOLE }
         const maxSpins = Math.min(10, Math.max(1, Number(args?.max_spins ?? 10) || 10))
         try {
           const result = await runner.run({ token: acc.consoleToken, signal: ctx.abort, maxSpins })
-          return JSON.stringify({ ok: true, ...result, summary: runner.summarize(result, whoOf(acc.auth)) }, null, 2)
+          return { ok: true, ...result, summary: runner.summarize(result, whoOf(acc.auth)) }
         } catch (error) {
-          return JSON.stringify({ ok: false, error: String(error?.message ?? error), status: error?.status ?? 0 })
+          return { ok: false, error: String(error?.message ?? error), status: error?.status ?? 0 }
         }
       },
     },
@@ -175,13 +248,14 @@ export function createTools({ consoleClient, catalog, runner, storePath = DEFAUL
         type: "object",
         properties: {
           logs: { type: "integer", description: "附带最近几条消耗记录（0-20，默认 5）", minimum: 0, maximum: 20 },
+          account: ACCOUNT_ARG,
         },
         additionalProperties: false,
       },
       async execute(args, ctx = {}) {
-        const acc = account()
-        if (!acc) return JSON.stringify({ ok: false, error: "CrowLLM 未登录" })
-        if (!acc.consoleToken) return JSON.stringify({ ok: false, error: NO_CONSOLE })
+        const { acc, accounts } = account(args?.account)
+        if (!acc) return noAccount(args?.account, accounts)
+        if (!acc.consoleToken) return { ok: false, error: NO_CONSOLE }
         const out = { ok: true, quotaPerUsd: 500_000 }
         try {
           const [self, subs] = await Promise.all([
@@ -203,7 +277,7 @@ export function createTools({ consoleClient, catalog, runner, storePath = DEFAUL
         } catch (error) {
           out.ok = false
           out.error = String(error?.message ?? error)
-          return JSON.stringify(out)
+          return out
         }
         const want = Math.min(20, Math.max(0, Number(args?.logs ?? 5) || 0))
         if (want > 0) {
@@ -220,7 +294,7 @@ export function createTools({ consoleClient, catalog, runner, storePath = DEFAUL
             out.logsError = String(error?.message ?? error)
           }
         }
-        return JSON.stringify(out)
+        return out
       },
     },
 
@@ -231,26 +305,27 @@ export function createTools({ consoleClient, catalog, runner, storePath = DEFAUL
         properties: {
           name: { type: "string", description: "要复用/新建的 key 名（默认 magpie，≤50 字符）" },
           reveal: { type: "boolean", description: "true 时返回明文 key（会进入对话上下文，慎用）" },
+          account: ACCOUNT_ARG,
         },
         additionalProperties: false,
       },
       async execute(args, ctx = {}) {
-        const acc = account()
-        if (!acc) return JSON.stringify({ ok: false, error: "CrowLLM 未登录" })
-        if (!acc.consoleToken) return JSON.stringify({ ok: false, error: NO_CONSOLE })
+        const { acc, accounts } = account(args?.account)
+        if (!acc) return noAccount(args?.account, accounts)
+        if (!acc.consoleToken) return { ok: false, error: NO_CONSOLE }
         const name = String(args?.name ?? "magpie").slice(0, 50)
         try {
           const got = await consoleClient.ensureKey({ token: acc.consoleToken, signal: ctx.abort, name })
-          return JSON.stringify({
+          return {
             ok: true,
             name: got.name,
             id: got.id,
             created: got.created,
             key: args?.reveal === true ? got.key : maskKey(got.key),
             note: got.created ? "新建了一条 key" : "复用了已有 key",
-          })
+          }
         } catch (error) {
-          return JSON.stringify({ ok: false, error: String(error?.message ?? error), status: error?.status ?? 0 })
+          return { ok: false, error: String(error?.message ?? error), status: error?.status ?? 0 }
         }
       },
     },

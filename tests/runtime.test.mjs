@@ -130,14 +130,14 @@ test("relay：SSE 按响应 content-type 透传，正文逐块到达", async () 
   assert.match(text, /\[DONE\]/)
 })
 
-test("relay：429 保留 retry-after", async () => {
+test("relay：429 的 retry-after 封顶 10 秒（0.2.2 起：上游写 60 也不让用户干等）", async () => {
   const fetchImpl = async () =>
     json({ error: { message: "rate limited", code: "rate_limit" } }, 429, { "retry-after": "60" })
   const plugin = await CrowLLMPlugin({}, { fetch: fetchImpl })
   const opts = await plugin.auth.loader(async () => authKey())
   const res = await opts.fetch("https://crowllm.com/v1/chat/completions", { method: "POST", body: "{}" })
   assert.equal(res.status, 429)
-  assert.equal(res.headers.get("retry-after"), "60")
+  assert.equal(res.headers.get("retry-after"), "10")
 })
 
 test("relay：站点用 429 说 key 无效（实测行为）→ 归一成 401，别让宿主当限流反复重试", async () => {
@@ -287,17 +287,17 @@ test("tools：六个工具都在，crew_daily 无会话时给出提示而不是�
   const plugin = await CrowLLMPlugin({}, { fetch: async () => json({}), storePath: join(tmpdir(), "magpie-crowllm-none.json") })
   const names = Object.keys(plugin.tool).sort()
   assert.deepEqual(names, ["crew_daily", "crew_status", "free_models", "key", "quota", "status"])
-  const out = JSON.parse(await plugin.tool.crew_daily.execute({}, {}))
+  const out = await plugin.tool.crew_daily.execute({}, {})
   assert.equal(out.ok, false)
   assert.match(out.error, /CrowLLM 未登录/)
 })
 
 test("tools：free_models 只列免费货架，不带 used=0 的假窗口", async () => {
   const plugin = await CrowLLMPlugin({}, { fetch: async () => json({}, 500), storePath: join(tmpdir(), "magpie-crowllm-none.json") })
-  const out = JSON.parse(await plugin.tool.free_models.execute({}, {}))
+  const out = await plugin.tool.free_models.execute({}, {})
   assert.ok(out.count >= 10)
   assert.ok(out.free.every((m) => typeof m.id === "string"))
-  const paid = JSON.parse(await plugin.tool.free_models.execute({ include_paid: true }, {}))
+  const paid = await plugin.tool.free_models.execute({ include_paid: true }, {})
   assert.ok(Array.isArray(paid.paid))
 })
 
@@ -654,4 +654,85 @@ test("errors：限流最多让用户等 10 秒；欠费不排队重试，账号�
   assert.equal(broke.status, 429)
   assert.equal(broke.headers.get("retry-after"), null, "欠费重试没用，不给 retry-after")
   assert.match(await broke.text(), /额度或余额不足/)
+})
+
+// ---- 0.3.0：协议线 / retry-after 封顶 / 工具对象契约 / 多账号 ----------------------
+
+test("provider：claude 走 anthropic、gemini 走 google(/v1beta)，其余走 openai-compatible", async () => {
+  const { sdkFor, modelEntry } = await import("../src/provider.mjs")
+  assert.equal(sdkFor({ id: "claude-sonnet-5", endpoints: ["openai", "anthropic"] }).npm, "@ai-sdk/anthropic")
+  const g = sdkFor({ id: "gemini-3.8-flash", endpoints: ["openai", "gemini"] })
+  assert.equal(g.npm, "@ai-sdk/google")
+  assert.equal(g.url, "https://crowllm.com/v1beta")
+  assert.equal(sdkFor({ id: "glm-4.7-flash:free", endpoints: ["openai", "openai-response"] }).npm, "@ai-sdk/openai-compatible")
+  const paid = modelEntry({ id: "x", ratio: 0.5, completionRatio: 2, free: false, endpoints: ["openai"] })
+  assert.equal(paid.costEstimated, true, "推算价必须标注来源")
+  const free = modelEntry({ id: "y:free", ratio: 0, free: true, endpoints: ["openai"] })
+  assert.ok(!free.costEstimated, "免费的 0 是站点声明，不是推算")
+})
+
+test("relay：上游 retry-after: 60 也封顶 10 秒（0.2.2 只封了默认值，这条是漏网）", async () => {
+  const { createRelay } = await import("../src/relay.mjs")
+  const relay = createRelay({
+    fetchImpl: async () => new Response(JSON.stringify({ error: { message: "slow down" } }), {
+      status: 429, headers: { "content-type": "application/json", "retry-after": "60" },
+    }),
+    getAuth: async () => ({}), tokenOf: () => "sk-test",
+  })
+  const res = await relay("https://crowllm.com/v1/chat/completions", { method: "POST", body: "{}" })
+  assert.equal(res.status, 429)
+  assert.equal(res.headers.get("retry-after"), "10")
+})
+
+test("relay：gemini 流路径纠正到 /v1beta，裸 JSON 也按 SSE 补帧", async () => {
+  const { createRelay } = await import("../src/relay.mjs")
+  let seen = ""
+  const relay = createRelay({
+    fetchImpl: async (url) => { seen = String(url); return json({ candidates: [{ content: { parts: [{ text: "hi" }] } }] }) },
+    getAuth: async () => ({}), tokenOf: () => "sk-test",
+  })
+  const res = await relay("https://crowllm.com/v1/models/gemini-3.8-flash:streamGenerateContent?alt=sse", { method: "POST", body: "{}" })
+  assert.match(seen, /\/v1beta\/models\/gemini-3\.8-flash:streamGenerateContent/)
+  assert.match(res.headers.get("content-type"), /text\/event-stream/)
+  const text = await res.text()
+  assert.match(text, /data: \{/)
+  assert.match(text, /data: \[DONE\]/)
+})
+
+test("relay：gemini 数组错误信封 [{error}] 不吞成 200", async () => {
+  const { createRelay } = await import("../src/relay.mjs")
+  const relay = createRelay({
+    fetchImpl: async () => json([{ error: { code: 400, message: "API key not valid", status: "INVALID_ARGUMENT" } }]),
+    getAuth: async () => ({}), tokenOf: () => "sk-test",
+  })
+  const res = await relay("https://crowllm.com/v1beta/models/g:generateContent", { method: "POST", body: "{}" })
+  assert.ok(res.status >= 400, `错误被吞成 ${res.status}`)
+})
+
+test("errors：lane is busy 归 503 容量（实测 responses 免费车道文案）", async () => {
+  const { asApiError } = await import("../src/errors.mjs")
+  const e = asApiError(429, { error: { message: "The lane is busy right now, please retry shortly.", type: "rate_limit_exceeded" } })
+  assert.equal(e.status, 503)
+  assert.equal(e.kept, true)
+})
+
+test("tools：返回普通对象（不是 JSON 字符串）；account 参数选不到就报错并列出可用账号", async () => {
+  const { mkdtempSync, writeFileSync } = await import("node:fs")
+  const dir = mkdtempSync(join(tmpdir(), "crowllm-tools-"))
+  const store = join(dir, "auth.json")
+  writeFileSync(store, JSON.stringify({
+    "crowllm#alice": { type: "api", key: "sk-alice", metadata: { savedAt: "2026-12-11T10:00:00Z" } },
+    "crowllm#bob": { type: "api", key: "sk-bob", metadata: { savedAt: "2026-12-11T12:00:00Z" } },
+  }))
+  const plugin = await CrowLLMPlugin({}, { fetch: async () => json({}, 500), storePath: store })
+  const st = await plugin.tool.status.execute({}, {})
+  assert.equal(typeof st, "object")
+  assert.equal(st.account, "crowllm#bob", "缺省取最近保存")
+  const alice = await plugin.tool.status.execute({ account: "alice" }, {})
+  assert.equal(alice.account, "crowllm#alice")
+  const miss = await plugin.tool.quota.execute({ account: "carol" }, {})
+  assert.equal(miss.ok, false)
+  assert.match(miss.error, /carol/)
+  assert.deepEqual(miss.accounts, ["crowllm#alice", "crowllm#bob"])
+  assert.ok(st.modelsByGroup.free >= 20 && st.modelsByGroup.pro >= 90, "分组模型数来自静态表")
 })

@@ -44,7 +44,7 @@ const MODEL_ONLY = /model_not_found|model_not_support|unsupported_model|模型�
 // 上游过载/容量不足：可重试，不搁置模型、不动账号
 // 「too many requests」是限流（每人/每分钟窗口），不是容量不足：它走 429 + 短 retry-after，
 // 让宿主快速重试，而不是把它当 503 去搁置 provider。
-const CAPACITY = /no available channel|无可用渠道|overloaded|system busy|capacity|繁忙|排队|service unavailable|no provider is serving .* right now/i
+const CAPACITY = /no available channel|无可用渠道|overloaded|system busy|lane is busy|capacity|繁忙|排队|service unavailable|no provider is serving .* right now/i
 // 真正的账号级认证失败 —— 必须精确，且通常来自鉴权检查
 const AUTH_FAIL = /api key is not valid|invalid[_ ]?api[_ ]?key|invalid_token|invalid_grant|AUTH_UNAUTHORIZED|token已失效|登录已过期|sign in again/i
 // 欠费/额度 —— 转 429 让宿主换号（文案命中 credit 类词）

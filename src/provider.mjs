@@ -42,6 +42,17 @@ function costOf(row) {
 // 统一产模型条目：静态(config)与动态(provider.models)共用，避免两处字段漂移。
 // 上游 id 用 api.id 表达（0.1.5560 契约，旧字段 apiId 不被识别）。
 // 顶层工具字段：静态 tool_call / 动态 toolcall；capabilities 内恒为 toolcall。
+// 协议翻译由 api.npm 决定（contract §4）：claude 走 Anthropic Messages（/v1/messages），
+// gemini 走原生 /v1beta/models/{id}:streamGenerateContent?alt=sse，其余走 chat completions。
+// 两条原生线的路由与鉴权已真 key 实测存在（2026-12-11：Bearer/x-api-key/x-goog-api-key 都过
+// 鉴权闸门，模型本身 pro-only，free 账号 503 plan gate —— pro 账号开箱即用）。
+export function sdkFor(row) {
+  const eps = row.endpoints ?? []
+  if (eps.includes("anthropic")) return { npm: "@ai-sdk/anthropic", url: API_BASE }
+  if (eps.includes("gemini")) return { npm: "@ai-sdk/google", url: `${BASE}/v1beta` }
+  return { npm: SDK, url: API_BASE }
+}
+
 export function modelEntry(row, { dynamic = false } = {}) {
   const topToolKey = dynamic ? "toolcall" : "tool_call"
   const input = inputsOf(row)
@@ -50,10 +61,14 @@ export function modelEntry(row, { dynamic = false } = {}) {
   if (Number.isFinite(row.context) && row.context > 0) limit.context = row.context
   if (Number.isFinite(row.output) && row.output > 0) limit.output = row.output
   const cost = costOf(row)
+  const sdk = sdkFor(row)
   return {
     id: row.id,
     name: row.id,
-    api: { id: row.id, url: API_BASE, npm: SDK },
+    api: { id: row.id, url: sdk.url, npm: sdk.npm },
+    // cost 来自 model_ratio × 2 的标定推算（非厂商价目表）；宿主不认这个字段也不影响，
+    // 工具输出与 README 都如实标注。免费模型的 0 是站点声明，不是推算。
+    ...(cost && !row.free ? { costEstimated: true } : {}),
     status: "active",
     ...(Object.keys(limit).length ? { limit } : {}),
     [topToolKey]: row.toolcall !== false,

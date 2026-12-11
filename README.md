@@ -213,12 +213,13 @@ docs/crowllm-api.md    站点接口与鉴权逆向记录
 - 旧的 `/api/user/checkin` 路由还在，但站点关掉了开关；插件只在文档里记录，不调用。
 - 控制台令牌与 sk- key 是两套凭据：令牌过期不影响模型调用。
 - 站点模型以 `,free`/`_thinking` 等后缀区分档位，选择器里按上游原名显示。
-- **协议面只接了 `POST /v1/chat/completions`**（144 个模型全部声明支持它）。站点另外还对外声明
-  `openai-response`（`/v1/responses`，139 个模型）、`anthropic`（`/v1/messages`，12 个）、
-  `gemini`（`/v1beta/models/{model}:generateContent`，14 个）三条线，以及 `/v1/alpha/search`、
-  `/v1/images/*`、`/v1/audio/*`、`/v1/rerank`、`/v1/video/*` —— 这些 relay 能原样透传（纯透传不挑路径），
-  但没有对应的 provider 条目/模型元数据，所以宿主还不会把请求发给它们。要不要接见
+- **协议**：全部可售模型默认 `POST /v1/chat/completions`（真 key 验证）；claude 模型走原生
+  Anthropic Messages（`@ai-sdk/anthropic`）、gemini 模型走原生 `/v1beta`（`@ai-sdk/google`）——
+  这两族模型 pro-only，路由与鉴权已实测、端到端成功调用需 pro 账号。`/v1/responses`
+  已真 key 验证（非流式 + SSE 全事件链），relay 原样透传。图像/语音/搜索等其余端点见
   [docs/protocol-coverage.md](docs/protocol-coverage.md)。
+- **价格口径**：付费模型的 `cost` 是 `model_ratio × 2` 的标定推算（条目标 `costEstimated: true`），
+  不是厂商价目表；免费模型的 0 是站点声明。真实扣费以 `quota` 工具的消耗记录为准。
 - 一个账号同时只能有「一条活的刷新 Cookie 链」：插件刷新后浏览器那枚就失效。想让网页也登着，
   就用「控制台令牌」方式（15 分钟一次）。
 
