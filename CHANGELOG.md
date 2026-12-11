@@ -50,6 +50,8 @@
   （24h 成功率/延迟/请求数）；新增第 7 个工具 `model_health`，合并定价健康度与 `/api/perf-metrics` 时序。
 - 测试套件 TTFB 用例注入 30ms 时钟：30.5s → 2.1s（15×）；回归测试 56 → 71 条全绿。
 - SSE 握手同样修预先 abort 永挂；错误信封兜底绝不带 2xx 出门；checkin partial 闭包 TDZ 修复。
+- 冷启动竞态：宿主先调 models() 后调 loader() 时，用调用方 auth 兜底取分组 —— 否则 free 账号首屏看到全部 pro-only 模型并缓存 10 分钟（实测 96 → 修复后 24，日志「71 models outside group free were hidden」）。
+- model_health 时序深切片：groups[].series 也只留最近 12 桶（此前只切顶层，单次输出 ~6KB）。
 
 ### 契约/文档
 

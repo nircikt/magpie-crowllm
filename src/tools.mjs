@@ -319,7 +319,13 @@ export function createTools({ consoleClient, catalog, runner, storePath = DEFAUL
           const perf = await consoleClient.perfMetrics(model, { signal: ctx.abort })
           // 时序可能很长：每组只留最近 12 个点
           if (perf && typeof perf === "object") {
-            out.perf = Object.fromEntries(Object.entries(perf).map(([k, v]) => [k, Array.isArray(v) ? v.slice(-12) : v]))
+            // 时序只留最近 12 桶（每桶 1h）：24 桶全量 ~6KB 纯浪费 token，趋势看尾部就够
+            out.perf = Object.fromEntries(Object.entries(perf).map(([k, v]) => [
+              k,
+              k === "groups" && Array.isArray(v)
+                ? v.map((g) => (g && Array.isArray(g.series) ? { ...g, series: g.series.slice(-12) } : g))
+                : Array.isArray(v) ? v.slice(-12) : v,
+            ]))
           } else out.perf = perf ?? null
         } catch (error) {
           out.perfError = String(error?.message ?? error)
