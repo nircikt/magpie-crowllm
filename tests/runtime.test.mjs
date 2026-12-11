@@ -642,3 +642,16 @@ test("catalog：只列账号分组真能调的模型（计划外的不下发）"
   const free = await catalog.read()
   assert.deepEqual(Object.keys(free).sort(), ["a:free", "c-free"], "free 账号看不到 pro-only 模型")
 })
+
+test("errors：限流最多让用户等 10 秒；欠费不排队重试，账号不被标退出", async () => {
+  const { errorResponseOf, asApiError } = await import("../src/errors.mjs")
+  const throttled = errorResponseOf(asApiError(429, { error: { message: "Too many requests, retry later", code: "rate_limit" } }))
+  assert.equal(throttled.status, 429)
+  assert.equal(throttled.headers.get("retry-after"), "10", "上游写 60 秒也不干等，砍到 10")
+  assert.equal(throttled.headers.get("x-magpie-sign-in"), "kept")
+
+  const broke = errorResponseOf(asApiError(429, { error: { message: "insufficient_quota: balance is not enough" } }))
+  assert.equal(broke.status, 429)
+  assert.equal(broke.headers.get("retry-after"), null, "欠费重试没用，不给 retry-after")
+  assert.match(await broke.text(), /额度或余额不足/)
+})

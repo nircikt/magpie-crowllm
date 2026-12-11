@@ -1,5 +1,19 @@
 # CHANGELOG
 
+## 0.2.2 — 2026-12-11
+
+### 429 等待时间砍到 10 秒（实测证据）
+
+`usage.jsonl` 最近 45 条 crowllm 记录里 **5 条 429**：上游免费通道是「每分钟」窗口，突发几次就限流。
+原先把上游 `retry-after: 60` 原样透传，宿主就真的睡 60 秒 —— 基准测试里那两个 62.7 s / 73.2 s 的
+尖峰就是它，不是插件开销。
+
+- 限流 429 → `retry-after: 10` + `x-magpie-sign-in: kept`
+- 欠费 429 → **不带** `retry-after`（充值才会好，排队重试只会白等）+ kept
+- `Too many requests` 从 CAPACITY(503) 改判 429：它是每人每分钟窗口，不是容量不足，
+  当 503 会被宿主拿去搁置 provider
+- `No provider is serving … right now（Try again later）` 归 503 + kept 可重试；
+  「这个账号能不能用这个模型」改由目录按 `enable_groups` 判定，不再靠错误文案猜
 ## 0.2.1 — 2026-12-11
 
 真 key 实测出来的两个「列表骗人」问题，连带把目录口径定死。

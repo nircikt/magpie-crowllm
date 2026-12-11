@@ -1,6 +1,6 @@
 {
   "name": "magpie-crowllm",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "CrowLLM for magpie: one OpenAI-compatible key in front of 144 models, with the free shelf, wallet, crew daily wheel and check-in wired in.",
   "type": "module",
   "main": "./index.mjs",

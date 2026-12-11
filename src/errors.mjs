@@ -37,11 +37,14 @@ export function errorResponse(status, code, message, headers = {}) {
 // 厂商「模型级」错误 —— 命中即 404，只搁置该模型，绝不动账号
 // 注意：容量/排队类文案（no available channel / overloaded / 繁忙）**不是**模型下线，
 // 它们是可重试的上游过载，归 CAPACITY → 503（A8）
-// 实测（2026-12-11 真 key）：`503 {"message":"No provider is serving <id> for your plan right now. Try again later."}`
-// 这是「这个账号的计划/分组用不了这个模型」——搁置该模型即可，重试不会变好，更不该动账号。
-const MODEL_ONLY = /model_not_found|model_not_support|unsupported_model|模型不存在|模型不支持|model is not available|not available for (?:this|your) (?:group|plan)|no such model|no provider is serving/i
+// 实测（2026-12-11 真 key）：pro-only 模型回 `503 No provider is serving <id> for your plan right now. Try again later.`
+// 文案带 Try again later → 归「容量不足」（CAPACITY，503 + kept，可重试），不搁置模型、也不动账号。
+// 「这个账号能不能用这个模型」由目录按 enable_groups 过滤决定，不靠这条错误猜。
+const MODEL_ONLY = /model_not_found|model_not_support|unsupported_model|模型不存在|模型不支持|model is not available|not available for (?:this|your) (?:group|plan)|no such model/i
 // 上游过载/容量不足：可重试，不搁置模型、不动账号
-const CAPACITY = /no available channel|无可用渠道|overloaded|system busy|too many requests|capacity|繁忙|排队|service unavailable/i
+// 「too many requests」是限流（每人/每分钟窗口），不是容量不足：它走 429 + 短 retry-after，
+// 让宿主快速重试，而不是把它当 503 去搁置 provider。
+const CAPACITY = /no available channel|无可用渠道|overloaded|system busy|capacity|繁忙|排队|service unavailable|no provider is serving .* right now/i
 // 真正的账号级认证失败 —— 必须精确，且通常来自鉴权检查
 const AUTH_FAIL = /api key is not valid|invalid[_ ]?api[_ ]?key|invalid_token|invalid_grant|AUTH_UNAUTHORIZED|token已失效|登录已过期|sign in again/i
 // 欠费/额度 —— 转 429 让宿主换号（文案命中 credit 类词）
@@ -68,11 +71,14 @@ export function asApiError(status, payload) {
   if (CAPACITY.test(code) || CAPACITY.test(msg))
     return new ApiError(503, CODES.upstream, msg || "上游繁忙，请稍后重试", { kept: true })
 
-  // 欠费/额度：429 + 明确的双命中文案（credit + broke），网关才不会指数重试
+  // 欠费/额度：充值才会好，重试无意义 —— 不带 retry-after，宿主立即失败并把文案给用户
   if (status === 402 || CREDIT.test(code) || CREDIT.test(msg))
-    return new ApiError(429, CODES.rateLimited, `额度或余额不足，无法继续调用，请充值后再试（上游原文：${msg || status}）`, { retryAfter: 60 })
-  if (status === 429)
-    return new ApiError(429, CODES.rateLimited, msg || "上游限流，请稍后重试", { retryAfter: 60 })
+    return new ApiError(429, CODES.rateLimited, `额度或余额不足，无法继续调用，请充值后再试（上游原文：${msg || status}）`, { kept: true })
+  // 限流：上游免费通道是「每分钟」窗口（实测 5 次突发就连着 429）。retry-after 原样透传 60 秒
+  // 会让用户在聊天里干等一分钟，所以砍到 10 秒：更大概率赶上新窗口，赶不上就快速报错。
+  if (status === 429) {
+    return new ApiError(429, CODES.rateLimited, msg || "上游限流，请稍后重试", { retryAfter: 10, kept: true })
+  }
 
   if (status >= 500) return new ApiError(status, CODES.upstream, msg || "上游错误")
   return new ApiError(status || 502, code || CODES.invalidRequest, msg || "请求失败")
