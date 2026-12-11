@@ -331,3 +331,12 @@ test("回归：relay 拿到带中文的 token 时自己净化，绝不把非法 
   assert.equal(res.status, 401)
   assert.equal(seen, null, "带中文的 key 不该走到 fetch")
 })
+
+test("回归：中英混排的坏 key 不许被「剥掉中文接着用」（它会退化成 bug32 发到上游）", async () => {
+  const { apiKeyOf, headerSafe } = await import("../src/auth.mjs")
+  assert.equal(headerSafe("  继续全面自检  有bug 的 32 个字符  "), "")
+  assert.equal(apiKeyOf(accountRecord({ key: "继续全面自检  有bug 的 32 个字符" })), "")
+  // 正常的粘贴噪声要能自动修好
+  assert.equal(headerSafe("  Bearer sk-abcdef1234567890  \n"), "sk-abcdef1234567890")
+  assert.equal(headerSafe("sk-abc\u200bdef1234567890"), "sk-abcdef1234567890")
+})

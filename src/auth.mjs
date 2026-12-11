@@ -87,10 +87,16 @@ export function looksLikeConsoleToken(v) {
 const UNSAFE_HEADER = /[^\x21-\x7e]/g
 const HAS_UNSAFE = /[^\x21-\x7e]/   // 不带 g，避免 lastIndex 抖动
 
+// 粘带的首尾空格/换行、网页里常见的零宽字符，都可以安全去掉；
+// 但**正文里出现中文/其它非 latin1 字符，就说明这不是 key，整条判定为无效**（返回空串），
+// 不做「剥掉中文接着用」——那样会把 "继续全面自检 有bug 的 32 个字符" 变成 "bug32" 发到上游。
 export function headerSafe(v) {
-  return String(v ?? "")
+  const s = String(v ?? "")
     .replace(/^\s*bearer\s+/i, "")
-    .replace(UNSAFE_HEADER, "")
+    .replace(/[\u200b-\u200f\ufeff]/g, "")   // 零宽/BOM
+    .replace(/\s+/g, "")                     // key 里不会有空白
+  if (!s) return ""
+  return UNSAFE_HEADER.test(s) ? "" : s
 }
 
 // 反代真正用的 key：去掉 Bearer 前缀与一切不可能进 header 的字符
